@@ -7,7 +7,8 @@ BiDi or Marionette. The design is in [docs/DESIGN.md](docs/DESIGN.md).
 ## Run
 
 ```sh
-export BROWSERD_ADMIN_TOKEN=$(openssl rand -hex 32)
+cp .env.example .env
+# set BROWSERD_ADMIN_TOKEN in .env (e.g. openssl rand -hex 32)
 docker compose up --build
 ```
 
@@ -34,7 +35,9 @@ curl -s -X POST localhost:8787/v1/browsers/<id>/rpc -H "Authorization: Bearer $T
 
 `examples/quickstart.py` does the same over a WebSocket session.
 
-## Configuration (environment)
+## Configuration (`.env` / environment)
+
+Copy `.env.example` to `.env`. Process environment variables override `.env`.
 
 | Variable | Default | Meaning |
 |---|---|---|
