@@ -14,6 +14,7 @@ from .errors import Problem
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 BLOB_RE = re.compile(r"^[0-9a-f]{32}$")
+VNC_PW_RE = re.compile(r"^[!-~]{6,64}$")  # printable ASCII, no spaces
 DEFAULT_QUOTAS = {"maxBrowsers": 4, "maxProfiles": 32, "maxBlobBytes": 1 << 30}
 
 
@@ -27,6 +28,16 @@ def check_name(name, what="name"):
     return name
 
 
+def new_vnc_password() -> str:
+    return secrets.token_urlsafe(9)  # 12 characters
+
+
+def check_vnc_password(password):
+    if not isinstance(password, str) or not VNC_PW_RE.match(password):
+        raise Problem("bad_request", "VNC passwords are 6-64 printable ASCII characters without spaces")
+    return password
+
+
 class Store:
     """Tenants (apps), their persistent profiles and their blobs."""
 
@@ -34,12 +45,20 @@ class Store:
         self.cfg = cfg
         self.root = Path(cfg.data_dir)
         self.path = self.root / "apps.json"
-        self.apps = {}  # name -> {"name", "tokenHash", "quotas", "created"}
+        self.apps = {}  # name -> {"name", "tokenHash", "vncPassword", "quotas", "created"}
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "apps").mkdir(exist_ok=True)
         os.chmod(self.root / "apps", 0o711)
         if self.path.exists():
             self.apps = {a["name"]: a for a in json.loads(self.path.read_text())}
+            # Apps created before KasmVNC had no VNC password; every app needs one.
+            changed = False
+            for app in self.apps.values():
+                if not app.get("vncPassword"):
+                    app["vncPassword"] = new_vnc_password()
+                    changed = True
+            if changed:
+                self._save()
 
     def _save(self):
         tmp = self.path.with_suffix(".tmp")
@@ -73,6 +92,7 @@ class Store:
             raise Problem("conflict", "app already exists")
         token = secrets.token_urlsafe(32)
         self.apps[name] = {"name": name, "tokenHash": hash_token(token),
+                           "vncPassword": new_vnc_password(),
                            "quotas": self._quotas(quotas), "created": time.time()}
         for sub in ("", "profiles", "blobs", "browsers"):
             d = self.app_dir(name) / sub
@@ -89,6 +109,15 @@ class Store:
         app["tokenHash"] = hash_token(token)
         self._save()
         return token
+
+    def set_vnc_password(self, name, password=None) -> str:
+        """Set the application's VNC password, or generate a new one."""
+        app = self.apps.get(name)
+        if not app:
+            raise Problem("not_found", "no such app")
+        app["vncPassword"] = check_vnc_password(password) if password is not None else new_vnc_password()
+        self._save()
+        return app["vncPassword"]
 
     def delete_app(self, name):
         if self.apps.pop(name, None) is None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,6 +35,10 @@ def _get(env, key: str, default: str) -> str:
     return default if val is None or val == "" else val
 
 
+def _flag(env, key: str) -> bool:
+    return _get(env, key, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 @dataclass(frozen=True)
 class Config:
     host: str = "0.0.0.0"
@@ -53,6 +58,13 @@ class Config:
     admin_token_generated: bool = False
     vnc_port_base: int = 5900
     vnc_port_count: int = 64
+    vnc_user: str = "foxtrot"
+    vnc_host: str = ""
+    vnc_tls: bool = False
+    vnc_cert: str = ""
+    vnc_key: str = ""
+    xvnc: str = ""
+    kasm_www: str = "/usr/share/kasmvnc/www"
     max_message: int = 64 * 1024 * 1024
     event_buffer: int = 2000
     default_timeout_ms: int = 30000
@@ -78,6 +90,14 @@ class Config:
             if "=" in pair:
                 k, v = pair.split("=", 1)
                 extra[k.strip()] = v.strip()
+        vnc_user = _get(env, "FOXTROTD_VNC_USER", "foxtrot")
+        if not re.match(r"^[A-Za-z0-9_.-]{1,32}$", vnc_user):
+            raise SystemExit("FOXTROTD_VNC_USER must match [A-Za-z0-9_.-]{1,32}")
+        vnc_tls = _flag(env, "FOXTROTD_VNC_TLS")
+        vnc_cert = _get(env, "FOXTROTD_VNC_CERT", "")
+        vnc_key = _get(env, "FOXTROTD_VNC_KEY", "")
+        if vnc_tls and not (vnc_cert and vnc_key):
+            raise SystemExit("FOXTROTD_VNC_TLS needs FOXTROTD_VNC_CERT and FOXTROTD_VNC_KEY")
         return cls(
             host=_get(env, "FOXTROTD_HOST", "0.0.0.0"),
             port=int(_get(env, "FOXTROTD_PORT", "8787")),
@@ -94,6 +114,13 @@ class Config:
             admin_token_generated=generated,
             vnc_port_base=int(_get(env, "FOXTROTD_VNC_PORT_BASE", "5900")),
             vnc_port_count=int(_get(env, "FOXTROTD_VNC_PORT_COUNT", "64")),
+            vnc_user=vnc_user,
+            vnc_host=_get(env, "FOXTROTD_VNC_HOST", ""),
+            vnc_tls=vnc_tls,
+            vnc_cert=vnc_cert,
+            vnc_key=vnc_key,
+            xvnc=_get(env, "FOXTROTD_XVNC", ""),
+            kasm_www=_get(env, "FOXTROTD_KASM_WWW", "/usr/share/kasmvnc/www"),
             event_buffer=int(_get(env, "FOXTROTD_EVENT_BUFFER", "2000")),
             browser_env=extra,
         )

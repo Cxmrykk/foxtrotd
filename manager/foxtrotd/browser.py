@@ -19,7 +19,7 @@ from pathlib import Path
 from . import PROTOCOL, provision
 from .errors import Problem
 from .input import Input
-from .store import check_name
+from .store import check_name, check_vnc_password
 
 log = logging.getLogger("foxtrotd.browser")
 
@@ -28,6 +28,9 @@ MAX_TIMEOUT_MS = 10 * 60 * 1000
 INTERNAL_PREFIXES = ("agent", "session", "hello", "chunk")
 CREATE_KEYS = {"profile", "screen", "proxy", "prefs", "extensions", "modules",
                "resistFingerprinting", "dialogs", "downloads", "idleTimeoutS", "vnc"}
+# KasmVNC also opens a native RFB port. It sits this far above the web port and
+# is not published by docker-compose.
+RFB_PORT_OFFSET = 1000
 
 
 def _read_display(fd: int) -> str:
@@ -175,7 +178,7 @@ class Browser:
         self.procs = []
         self.uid = None
         self.vnc_port = None
-        self.vnc_password = None
+        self.vnc_password = None  # per-browser override; None means the application's password
         self.hello = None
         self.seq = 0
         self.events = deque(maxlen=self.cfg.event_buffer)
@@ -189,6 +192,11 @@ class Browser:
         self._bg = set()
 
     # ---- description ----------------------------------------------------------
+
+    @property
+    def vnc_secret(self) -> str:
+        """The effective VNC password: the browser's own, else the application's."""
+        return self.vnc_password or self.app["vncPassword"]
 
     def info(self) -> dict:
         out = {
@@ -204,7 +212,12 @@ class Browser:
         if self.last_error:
             out["lastError"] = self.last_error
         if self.vnc_port:
-            out["vnc"] = {"port": self.vnc_port, "password": self.vnc_password}
+            out["vnc"] = {
+                "port": self.vnc_port,
+                "scheme": "https" if self.cfg.vnc_tls else "http",
+                "username": self.cfg.vnc_user,
+                "password": self.vnc_secret,
+            }
         return out
 
     def x_env(self) -> dict:
@@ -285,6 +298,26 @@ class Browser:
             return {}
         return {"user": self.uid, "group": self.uid, "extra_groups": []}
 
+    def _write_kasmpasswd(self):
+        """Write $HOME/.kasmpasswd with the effective VNC password (basic auth for the web viewer)."""
+        tool = shutil.which("kasmvncpasswd")
+        if not tool:
+            raise RuntimeError("kasmvncpasswd is not installed")
+        (self.home / ".vnc").mkdir(parents=True, exist_ok=True)
+        path = self.home / ".kasmpasswd"
+        path.unlink(missing_ok=True)  # the tool appends users, so always start clean
+        secret = self.vnc_secret
+        env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": str(self.home)}
+        try:
+            subprocess.run([tool, "-u", self.cfg.vnc_user, "-wo"], input=f"{secret}\n{secret}\n".encode(),
+                           env=env, capture_output=True, check=True)
+        except subprocess.CalledProcessError as e:
+            detail = (e.stderr or e.stdout or b"").decode(errors="replace").strip()
+            raise RuntimeError(f"kasmvncpasswd failed: {detail}") from None
+        if not path.is_file():
+            raise RuntimeError("kasmvncpasswd did not create .kasmpasswd")
+        os.chmod(path, 0o600)
+
     def _provision(self):
         for d in (self.dir, self.home, self.downloads, self.profile, self.run):
             d.mkdir(parents=True, exist_ok=True)
@@ -299,15 +332,7 @@ class Browser:
         provision.write_native_manifest(self.home, self.cfg)
         provision.write_xauthority(self.xauth)
         if self.vnc_port:
-            tool = shutil.which("vncpasswd") or shutil.which("tigervncpasswd")
-            if not tool:
-                raise RuntimeError("vncpasswd is not installed")
-            out = subprocess.run([tool, "-f"], input=(self.vnc_password + "\n").encode(),
-                                 capture_output=True, check=True).stdout
-            pw = self.run / "vncpasswd"
-            fd = os.open(pw, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(out)
+            self._write_kasmpasswd()  # runs on every start, so a rotated password applies on restart
         self.socket.unlink(missing_ok=True)
         if self.uid is not None:
             for d in (self.dir, self.profile, self.run):
@@ -338,10 +363,21 @@ class Browser:
         width, height = self.screen
         r_fd, w_fd = os.pipe()
         if self.vnc_port:
-            cmd = ["Xvnc", "-displayfd", str(w_fd), "-geometry", f"{width}x{height}", "-depth", "24",
-                   "-rfbport", str(self.vnc_port), "-SecurityTypes", "VncAuth",
-                   "-PasswordFile", str(self.run / "vncpasswd"), "-AlwaysShared",
+            xvnc = self.cfg.xvnc or shutil.which("Xkasmvnc") or shutil.which("Xvnc")
+            if not xvnc:
+                os.close(r_fd)
+                os.close(w_fd)
+                raise RuntimeError("KasmVNC is not installed (no Xkasmvnc or Xvnc)")
+            cmd = [xvnc, "-displayfd", str(w_fd), "-geometry", f"{width}x{height}", "-depth", "24",
+                   "-rfbport", str(self.vnc_port + RFB_PORT_OFFSET),
+                   "-websocketPort", str(self.vnc_port),
+                   "-httpd", self.cfg.kasm_www,
+                   "-interface", "0.0.0.0",
+                   "-KasmPasswordFile", str(self.home / ".kasmpasswd"),
+                   "-AlwaysShared",
                    "-auth", str(self.xauth), "-nolisten", "tcp"]
+            if self.cfg.vnc_tls:
+                cmd += ["-sslOnly", "-cert", self.cfg.vnc_cert, "-key", self.cfg.vnc_key]
         else:
             cmd = ["Xvfb", "-displayfd", str(w_fd), "-screen", "0", f"{width}x{height}x24",
                    "-auth", str(self.xauth), "-nolisten", "tcp", "-noreset"]
@@ -656,10 +692,16 @@ class Registry:
         idle = opts.get("idleTimeoutS")
         if idle is not None and (isinstance(idle, bool) or not isinstance(idle, (int, float)) or idle < 0):
             raise Problem("bad_request", "idleTimeoutS must be a non-negative number")
-        vnc = opts.get("vnc") or False
+        # False: no viewer. True or {}: viewer with the application's password.
+        # {"password": "..."}: viewer with a password of its own.
+        vnc = opts.get("vnc")
+        if vnc is None:
+            vnc = False
         if vnc is not True and vnc is not False:
-            if not (isinstance(vnc, dict) and isinstance(vnc.get("password", ""), str)):
+            if not isinstance(vnc, dict) or not set(vnc) <= {"password"}:
                 raise Problem("bad_request", "vnc must be true or {password}")
+            if vnc.get("password") is not None:
+                check_vnc_password(vnc["password"])
 
         spec = {
             "profile": profile,
@@ -710,12 +752,12 @@ class Registry:
                 if not self.free_uids:
                     raise Problem("quota_exceeded", "no free uid for another browser")
                 b.uid = self.free_uids.pop(0)
-            if vnc:
+            if vnc is not False:
                 if not self.free_vnc:
                     raise Problem("quota_exceeded", "no free VNC port")
                 b.vnc_port = self.free_vnc.pop(0)
-                given = vnc.get("password") if isinstance(vnc, dict) else None
-                b.vnc_password = (given or secrets.token_urlsafe(8))[:8]  # VncAuth uses 8 characters
+                if isinstance(vnc, dict):
+                    b.vnc_password = vnc.get("password")  # None keeps the application's password
         except BaseException:
             self._release(b)
             shutil.rmtree(b.dir, ignore_errors=True)

@@ -5,7 +5,7 @@ import pytest
 from foxtrotd import provision
 from foxtrotd.config import Config
 from foxtrotd.errors import Problem
-from foxtrotd.store import Store
+from foxtrotd.store import Store, check_vnc_password
 
 
 def make_store(tmp_path):
@@ -74,6 +74,36 @@ def test_app_tokens(tmp_path):
     new = store.rotate_token("demo")
     assert store.by_token(token) is None
     assert store.by_token(new)["quotas"]["maxBrowsers"] == 2
+
+
+def test_app_vnc_password(tmp_path):
+    store = make_store(tmp_path)
+    store.create_app("demo")
+    app = store.apps["demo"]
+    check_vnc_password(app["vncPassword"])  # generated passwords satisfy the rules
+    assert "vncPassword" not in store.public(app)
+    assert store.set_vnc_password("demo", "hunter22") == "hunter22"
+    assert make_store(tmp_path).apps["demo"]["vncPassword"] == "hunter22"  # persisted
+    regenerated = store.set_vnc_password("demo")
+    assert regenerated != "hunter22"
+    with pytest.raises(Problem) as e:
+        store.set_vnc_password("nope")
+    assert e.value.code == "not_found"
+
+
+def test_vnc_password_backfilled(tmp_path):
+    store = make_store(tmp_path)
+    store.create_app("old")
+    del store.apps["old"]["vncPassword"]
+    store._save()
+    assert make_store(tmp_path).apps["old"]["vncPassword"]
+
+
+@pytest.mark.parametrize("bad", ["short", "has space", "", None, 12345678, "x" * 65, "tab\tchar1"])
+def test_vnc_password_rules(bad):
+    with pytest.raises(Problem) as e:
+        check_vnc_password(bad)
+    assert e.value.code == "bad_request"
 
 
 def test_blobs_inline_and_externalise(tmp_path):

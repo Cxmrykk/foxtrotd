@@ -5,9 +5,11 @@ import asyncio
 import base64
 import contextlib
 import hmac
+import html
 import json
 import logging
 from pathlib import Path
+from urllib.parse import quote
 
 import aiohttp
 from aiohttp import web
@@ -60,6 +62,21 @@ def _token(request):
     return request.query.get("access_token")  # for WebSocket clients that cannot set headers
 
 
+def _page_token(request):
+    """Token for the /admin page: the password of a Basic login, or a Bearer token."""
+    header = request.headers.get("Authorization", "")
+    if header.startswith("Basic "):
+        try:
+            raw = base64.b64decode(header[6:].strip()).decode()
+        except (ValueError, UnicodeDecodeError):
+            return None
+        user, _, password = raw.partition(":")
+        return password or user  # tolerate the token being typed into the user name field
+    if header.startswith("Bearer "):
+        return header[7:].strip()
+    return None
+
+
 class Api:
     def __init__(self, cfg, store: Store, reg: Registry):
         self.cfg = cfg
@@ -100,6 +117,89 @@ class Api:
             raise Problem(reply.get("error") or "exception", reply.get("detail") or "")
         return {k: v for k, v in reply.items() if k not in ENVELOPE_KEYS}
 
+    # ---- the /admin page --------------------------------------------------------
+
+    @staticmethod
+    def _login_required():
+        return web.Response(
+            status=401,
+            text="<!doctype html><title>foxtrotd</title><p>A token is required. "
+                 "Enter the admin token or an application token as the password.</p>",
+            content_type="text/html",
+            charset="utf-8",
+            headers={"WWW-Authenticate": 'Basic realm="foxtrotd (the password is your token)"',
+                     "Cache-Control": "no-store"})
+
+    @staticmethod
+    def _vnc_urls(vnc: dict, host: str):
+        """(plain URL, URL with the login embedded)."""
+        base = f"{vnc['scheme']}://"
+        where = f"{host}:{vnc['port']}/"
+        login = f"{quote(vnc['username'], safe='')}:{quote(vnc['password'], safe='')}@"
+        return base + where, base + login + where
+
+    async def root(self, request):
+        raise web.HTTPFound("/admin")
+
+    async def admin_page(self, request):
+        token = _page_token(request)
+        if not token:
+            return self._login_required()
+        if hmac.compare_digest(token.encode(), self.cfg.admin_token.encode()):
+            apps, is_admin = list(self.store.apps.values()), True
+        else:
+            app = self.store.by_token(token)
+            if not app:
+                return self._login_required()
+            apps, is_admin = [app], False
+
+        host = self.cfg.vnc_host or request.url.host or "localhost"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"  # IPv6 literal
+        esc = html.escape
+
+        scope = "all applications" if is_admin else "application " + esc(apps[0]["name"])
+        parts = [
+            "<!doctype html>",
+            '<html lang="en"><head><meta charset="utf-8"><title>foxtrotd</title></head><body>',
+            "<h1>foxtrotd</h1>",
+            f'<p>Showing {scope}. <a href="/admin">Refresh</a></p>',
+        ]
+        if not apps:
+            parts.append("<p>No applications.</p>")
+        for app in apps:
+            parts.append(f"<h2>{esc(app['name'])}</h2>")
+            parts.append(
+                f"<p>VNC login for this application's browsers: user <code>{esc(self.cfg.vnc_user)}</code>, "
+                f"password <code>{esc(app['vncPassword'])}</code></p>")
+            browsers = self.reg.list(app)
+            if not browsers:
+                parts.append("<p>No browsers.</p>")
+                continue
+            parts.append('<table border="1" cellpadding="4" cellspacing="0">')
+            parts.append("<tr><th>Browser</th><th>State</th><th>Profile</th><th>Screen</th><th>VNC</th></tr>")
+            for b in browsers:
+                info = b.info()
+                vnc = info.get("vnc")
+                if vnc:
+                    plain, direct = self._vnc_urls(vnc, host)
+                    cell = (f'<a href="{esc(direct)}" target="_blank" rel="noopener noreferrer">open</a>'
+                            f" &middot; <code>{esc(plain)}</code>")
+                    if b.vnc_password:
+                        cell += f" &middot; own password: <code>{esc(b.vnc_password)}</code>"
+                else:
+                    cell = "no VNC"
+                profile = esc(info["profile"]) if info["profile"] else "(ephemeral)"
+                size = f"{info['screen']['width']}x{info['screen']['height']}"
+                parts.append(
+                    f"<tr><td><code>{esc(info['id'])}</code></td><td>{esc(info['state'])}</td>"
+                    f"<td>{profile}</td><td>{size}</td><td>{cell}</td></tr>")
+            parts.append("</table>")
+        parts.append("</body></html>")
+        # The page carries VNC logins: never cache it and never leak it through a Referer.
+        return web.Response(text="\n".join(parts), content_type="text/html", charset="utf-8",
+                            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
     # ---- admin ----------------------------------------------------------------
 
     async def admin_list(self, request):
@@ -110,7 +210,8 @@ class Api:
         self._admin(request)
         body = await _body(request)
         token = self.store.create_app(body.get("name"), body.get("quotas"))
-        return _json({"app": self.store.public(self.store.apps[body["name"]]), "token": token}, 201)
+        app = self.store.apps[body["name"]]
+        return _json({"app": self.store.public(app), "token": token, "vncPassword": app["vncPassword"]}, 201)
 
     async def admin_delete(self, request):
         self._admin(request)
@@ -124,6 +225,13 @@ class Api:
     async def admin_rotate(self, request):
         self._admin(request)
         return _json({"token": self.store.rotate_token(request.match_info["app"])})
+
+    async def admin_rotate_vnc(self, request):
+        """Set (body {"password"}) or regenerate the application's VNC password.
+        Running browsers pick it up the next time they start."""
+        self._admin(request)
+        body = await _body(request)
+        return _json({"vncPassword": self.store.set_vnc_password(request.match_info["app"], body.get("password"))})
 
     # ---- browsers -------------------------------------------------------------
 
@@ -387,10 +495,15 @@ def build_app(cfg) -> web.Application:
     r = app.router
     r.add_get("/healthz", healthz)
 
+    r.add_get("/", api.root)
+    r.add_get("/admin", api.admin_page)
+    r.add_get("/admin/", api.admin_page)
+
     r.add_get("/v1/admin/apps", api.admin_list)
     r.add_post("/v1/admin/apps", api.admin_create)
     r.add_delete("/v1/admin/apps/{app}", api.admin_delete)
     r.add_post("/v1/admin/apps/{app}/token", api.admin_rotate)
+    r.add_post("/v1/admin/apps/{app}/vnc-password", api.admin_rotate_vnc)
 
     r.add_get("/v1/browsers", api.browsers_list)
     r.add_post("/v1/browsers", api.browsers_create)

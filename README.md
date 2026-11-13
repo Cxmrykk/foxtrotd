@@ -12,7 +12,8 @@ cp .env.example .env
 docker compose up --build
 ```
 
-Create an app (tenant); the token is shown once:
+Create an app (tenant); the app token and the app's VNC password are shown once
+in the response (the VNC password can be read again on `/admin`):
 
 ```sh
 curl -s -X POST localhost:8787/v1/admin/apps \
@@ -35,6 +36,30 @@ curl -s -X POST localhost:8787/v1/browsers/<id>/rpc -H "Authorization: Bearer $T
 
 `examples/quickstart.py` does the same over a WebSocket session.
 
+## Watching a browser (KasmVNC)
+
+Create the browser with `"vnc": true`. Each such browser gets a KasmVNC web
+viewer on a port from the VNC pool (default 5900-5963; publish that range in
+`docker-compose.yml`).
+
+Open `http://localhost:8787/admin`. Your browser asks for a login: type your
+token as the **password** (the user name is ignored). The page is plain HTML,
+with no JavaScript, and lists browsers with a link that opens each viewer already
+signed in.
+
+- The **admin token** lists every application. An **app token** lists only that app.
+- Every browser of an application shares the application's VNC password. It is
+  generated when the app is created, always enforced, and shown on `/admin`.
+- A single browser may use its own password: `"vnc": {"password": "..."}`
+  (6-64 printable ASCII characters, no spaces).
+- Rotate or set an application's password with
+  `POST /v1/admin/apps/{app}/vnc-password` (body `{}` to generate, or
+  `{"password": "..."}`). Running browsers use the new password after a restart
+  (`POST /v1/browsers/{b}/restart`).
+- The links embed the login, so treat the `/admin` page like a password. Viewers
+  use plain HTTP by default; set `FOXTROTD_VNC_TLS=1` with a certificate, or put
+  a TLS-terminating reverse proxy in front.
+
 ## Configuration (`.env` / environment)
 
 Copy `.env.example` to `.env`. Process environment variables override `.env`.
@@ -46,7 +71,11 @@ Copy `.env.example` to `.env`. Process environment variables override `.env`.
 | `FOXTROTD_HOST` / `FOXTROTD_PORT` | `0.0.0.0` / `8787` | listen address |
 | `FOXTROTD_DATA` / `FOXTROTD_RUN` | `/data` / `/run/foxtrotd` | state and runtime directories |
 | `FOXTROTD_UID_BASE` / `FOXTROTD_UID_COUNT` | `20000` / `64` | uid pool for `ISOLATION=uid` |
-| `FOXTROTD_VNC_PORT_BASE` / `FOXTROTD_VNC_PORT_COUNT` | `5900` / `64` | VNC port pool |
+| `FOXTROTD_VNC_PORT_BASE` / `FOXTROTD_VNC_PORT_COUNT` | `5900` / `64` | KasmVNC web viewer port pool (each viewer also uses port + 1000 internally) |
+| `FOXTROTD_VNC_USER` | `foxtrot` | basic-auth user name of every viewer |
+| `FOXTROTD_VNC_HOST` | empty | host name used in `/admin` links (empty: the host you opened `/admin` with) |
+| `FOXTROTD_VNC_TLS` / `FOXTROTD_VNC_CERT` / `FOXTROTD_VNC_KEY` | off | serve viewers over HTTPS with this certificate and key |
+| `FOXTROTD_XVNC` / `FOXTROTD_KASM_WWW` | autodetected | KasmVNC server binary and web root |
 | `FOXTROTD_BROWSER_ENV` | empty | extra `K=V,K=V` environment for LibreWolf |
 | `FOXTROTD_EVENT_BUFFER` | `2000` | events kept per browser for `?since=` |
 
