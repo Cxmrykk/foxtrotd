@@ -4,11 +4,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import hmac
 import html
 import json
 import logging
-from pathlib import Path
+import os
+import re
+import time
 from urllib.parse import quote
 
 import aiohttp
@@ -27,6 +30,21 @@ ENVELOPE_KEYS = ("v", "type", "id")
 
 def _json(data, status=200):
     return web.json_response(data, status=status)
+
+
+def _attachment(name: str) -> str:
+    """Content-Disposition value that forces a download and survives odd file names."""
+    fallback = re.sub(r"[^A-Za-z0-9._-]", "_", name) or "download"
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
+def _size(n: int) -> str:
+    value = float(n)
+    for unit in ("B", "KB", "MB"):
+        if value < 1024:
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} GB"
 
 
 @web.middleware
@@ -63,7 +81,7 @@ def _token(request):
 
 
 def _page_token(request):
-    """Token for the /admin page: the password of a Basic login, or a Bearer token."""
+    """Token for the /admin pages: the password of a Basic login, or a Bearer token."""
     header = request.headers.get("Authorization", "")
     if header.startswith("Basic "):
         try:
@@ -117,7 +135,7 @@ class Api:
             raise Problem(reply.get("error") or "exception", reply.get("detail") or "")
         return {k: v for k, v in reply.items() if k not in ENVELOPE_KEYS}
 
-    # ---- the /admin page --------------------------------------------------------
+    # ---- the /admin pages -------------------------------------------------------
 
     @staticmethod
     def _login_required():
@@ -129,6 +147,32 @@ class Api:
             charset="utf-8",
             headers={"WWW-Authenticate": 'Basic realm="foxtrotd (the password is your token)"',
                      "Cache-Control": "no-store"})
+
+    def _page_auth(self, request):
+        """(is_admin, app or None, token) for the /admin pages, or None when the login is missing or wrong."""
+        token = _page_token(request)
+        if not token:
+            return None
+        if hmac.compare_digest(token.encode(), self.cfg.admin_token.encode()):
+            return True, None, token
+        app = self.store.by_token(token)
+        if app:
+            return False, app, token
+        return None
+
+    def _page_browser(self, auth, bid: str):
+        """The browser, if this login may see it. The admin token sees every app's browsers."""
+        is_admin, app, _ = auth
+        b = self.reg.browsers.get(bid)
+        if not b or (not is_admin and b.app["name"] != app["name"]):
+            raise Problem("not_found", "no such browser")
+        return b
+
+    def _csrf(self, token: str, bid: str) -> str:
+        """Stateless CSRF token for the restart form. Browsers resend cached Basic credentials on
+        cross-site form posts, so the credentials alone do not prove the user meant the request."""
+        msg = f"restart:{bid}:{token}".encode()
+        return hmac.new(self.cfg.admin_token.encode(), msg, hashlib.sha256).hexdigest()
 
     @staticmethod
     def _vnc_urls(vnc: dict, host: str):
@@ -142,21 +186,17 @@ class Api:
         raise web.HTTPFound("/admin")
 
     async def admin_page(self, request):
-        token = _page_token(request)
-        if not token:
+        auth = self._page_auth(request)
+        if not auth:
             return self._login_required()
-        if hmac.compare_digest(token.encode(), self.cfg.admin_token.encode()):
-            apps, is_admin = list(self.store.apps.values()), True
-        else:
-            app = self.store.by_token(token)
-            if not app:
-                return self._login_required()
-            apps, is_admin = [app], False
+        is_admin, app, token = auth
+        apps = list(self.store.apps.values()) if is_admin else [app]
 
         host = self.cfg.vnc_host or request.url.host or "localhost"
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"  # IPv6 literal
         esc = html.escape
+        ttl = self.cfg.download_ttl_s
 
         scope = "all applications" if is_admin else "application " + esc(apps[0]["name"])
         parts = [
@@ -165,19 +205,23 @@ class Api:
             "<h1>foxtrotd</h1>",
             f'<p>Showing {scope}. <a href="/admin">Refresh</a></p>',
         ]
+        if ttl:
+            parts.append(f"<p>Downloaded files are kept for {ttl // 60 if ttl >= 60 else ttl} "
+                         f"{'minutes' if ttl >= 60 else 'seconds'} and then deleted.</p>")
         if not apps:
             parts.append("<p>No applications.</p>")
-        for app in apps:
-            parts.append(f"<h2>{esc(app['name'])}</h2>")
+        for a in apps:
+            parts.append(f"<h2>{esc(a['name'])}</h2>")
             parts.append(
                 f"<p>VNC login for this application's browsers: user <code>{esc(self.cfg.vnc_user)}</code>, "
-                f"password <code>{esc(app['vncPassword'])}</code></p>")
-            browsers = self.reg.list(app)
+                f"password <code>{esc(a['vncPassword'])}</code></p>")
+            browsers = self.reg.list(a)
             if not browsers:
                 parts.append("<p>No browsers.</p>")
                 continue
             parts.append('<table border="1" cellpadding="4" cellspacing="0">')
-            parts.append("<tr><th>Browser</th><th>State</th><th>Profile</th><th>Screen</th><th>VNC</th></tr>")
+            parts.append("<tr><th>Browser</th><th>State</th><th>Profile</th><th>Screen</th>"
+                         "<th>VNC</th><th>Downloads</th><th>Actions</th></tr>")
             for b in browsers:
                 info = b.info()
                 vnc = info.get("vnc")
@@ -191,14 +235,52 @@ class Api:
                     cell = "no VNC"
                 profile = esc(info["profile"]) if info["profile"] else "(ephemeral)"
                 size = f"{info['screen']['width']}x{info['screen']['height']}"
+
+                files = b.list_downloads()
+                if files:
+                    items = []
+                    for f in files:
+                        href = f"/admin/downloads/{quote(b.id, safe='')}/{quote(f['name'], safe='')}"
+                        note = _size(f["size"])
+                        if "expires" in f:
+                            note += ", expires " + time.strftime("%H:%M:%S", time.gmtime(f["expires"])) + " UTC"
+                        items.append(f'<li><a href="{esc(href)}">{esc(f["name"])}</a> ({esc(note)})</li>')
+                    downloads = "<ul>" + "".join(items) + "</ul>"
+                else:
+                    downloads = "none"
+
+                restart = (f'<form method="post" action="/admin/browsers/{esc(b.id)}/restart">'
+                           f'<input type="hidden" name="csrf" value="{self._csrf(token, b.id)}">'
+                           '<button type="submit">Restart</button></form>')
                 parts.append(
                     f"<tr><td><code>{esc(info['id'])}</code></td><td>{esc(info['state'])}</td>"
-                    f"<td>{profile}</td><td>{size}</td><td>{cell}</td></tr>")
+                    f"<td>{profile}</td><td>{size}</td><td>{cell}</td><td>{downloads}</td>"
+                    f"<td>{restart}</td></tr>")
             parts.append("</table>")
         parts.append("</body></html>")
         # The page carries VNC logins: never cache it and never leak it through a Referer.
         return web.Response(text="\n".join(parts), content_type="text/html", charset="utf-8",
                             headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+    async def admin_restart(self, request):
+        auth = self._page_auth(request)
+        if not auth:
+            return self._login_required()
+        b = self._page_browser(auth, request.match_info["b"])
+        form = await request.post()
+        supplied = str(form.get("csrf", ""))
+        if not hmac.compare_digest(supplied.encode(), self._csrf(auth[2], b.id).encode()):
+            raise Problem("forbidden", "missing or invalid CSRF token; reload /admin and try again")
+        log.info("browser %s: restart requested from /admin", b.id)
+        await b.restart()
+        raise web.HTTPSeeOther("/admin")
+
+    async def admin_download(self, request):
+        auth = self._page_auth(request)
+        if not auth:
+            return self._login_required()
+        b = self._page_browser(auth, request.match_info["b"])
+        return await self._send_download(request, b, request.match_info["name"])
 
     # ---- admin ----------------------------------------------------------------
 
@@ -413,22 +495,38 @@ class Api:
 
     # ---- downloads ------------------------------------------------------------
 
+    async def _send_download(self, request, b, name: str):
+        """Stream one finished download. Files are untrusted web content and are served from the
+        same origin as /admin, so they are always attachments, never sniffed and sandboxed."""
+        fd, st = b.open_download(name)
+        try:
+            resp = web.StreamResponse(headers={
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(st.st_size),
+                "Content-Disposition": _attachment(name),
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "sandbox",
+                "Cache-Control": "no-store",
+            })
+            await resp.prepare(request)
+            loop = asyncio.get_running_loop()
+            left = st.st_size
+            while left > 0:
+                chunk = await loop.run_in_executor(None, os.read, fd, min(left, 1 << 20))
+                if not chunk:
+                    break
+                left -= len(chunk)
+                await resp.write(chunk)
+            await resp.write_eof()
+            return resp
+        finally:
+            os.close(fd)
+
     async def downloads_list(self, request):
-        b = self._browser(request)
-        files = []
-        if b.downloads.is_dir():
-            for p in sorted(b.downloads.iterdir()):
-                if p.is_file() and not p.is_symlink():
-                    files.append({"name": p.name, "size": p.stat().st_size})
-        return _json({"downloads": files})
+        return _json({"downloads": self._browser(request).list_downloads()})
 
     async def download_get(self, request):
-        b = self._browser(request)
-        name = request.match_info["name"]
-        path = b.downloads / name
-        if name != Path(name).name or name in ("", ".", "..") or path.is_symlink() or not path.is_file():
-            raise Problem("not_found", "no such download")
-        return web.FileResponse(path)
+        return await self._send_download(request, self._browser(request), request.match_info["name"])
 
     # ---- profiles -------------------------------------------------------------
 
@@ -498,6 +596,8 @@ def build_app(cfg) -> web.Application:
     r.add_get("/", api.root)
     r.add_get("/admin", api.admin_page)
     r.add_get("/admin/", api.admin_page)
+    r.add_post("/admin/browsers/{b}/restart", api.admin_restart)
+    r.add_get("/admin/downloads/{b}/{name}", api.admin_download, allow_head=False)
 
     r.add_get("/v1/admin/apps", api.admin_list)
     r.add_post("/v1/admin/apps", api.admin_create)
@@ -541,7 +641,7 @@ def build_app(cfg) -> web.Application:
     r.add_post("/v1/browsers/{b}/input/{action}", api.input_action)
 
     r.add_get("/v1/browsers/{b}/downloads", api.downloads_list)
-    r.add_get("/v1/browsers/{b}/downloads/{name}", api.download_get)
+    r.add_get("/v1/browsers/{b}/downloads/{name}", api.download_get, allow_head=False)
 
     r.add_get("/v1/profiles", api.profiles_list)
     r.add_post("/v1/profiles", api.profiles_create)

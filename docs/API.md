@@ -10,8 +10,8 @@ This document describes how to connect to and drive a running `foxtrotd` (Foxtro
 
 Two bearer token tiers are used:
 
-- **Admin token** (`FOXTROTD_ADMIN_TOKEN`): Required for `/v1/admin/*` endpoints. Also accepted (as the password) by the `/admin` page.
-- **App token** (issued when creating an app or rotating its token): Required for `/v1/browsers*`, `/v1/profiles*`, and `/v1/blobs*`. Also accepted (as the password) by the `/admin` page.
+- **Admin token** (`FOXTROTD_ADMIN_TOKEN`): Required for `/v1/admin/*` endpoints. Also accepted (as the password) by the `/admin` pages.
+- **App token** (issued when creating an app or rotating its token): Required for `/v1/browsers*`, `/v1/profiles*`, and `/v1/blobs*`. Also accepted (as the password) by the `/admin` pages.
 
 Pass the token in the `Authorization` header:
 
@@ -21,7 +21,7 @@ Authorization: Bearer <token>
 
 For clients that cannot set headers (such as browser WebSocket clients), `?access_token=<token>` may be passed as a query parameter.
 
-The `/admin` page additionally accepts HTTP Basic authentication so that a browser can prompt for it: the token is the **password** and the user name is ignored.
+The `/admin` pages additionally accept HTTP Basic authentication so that a browser can prompt for it: the token is the **password** and the user name is ignored.
 
 `GET /healthz` requires no authentication and returns:
 
@@ -38,8 +38,8 @@ The `/admin` page additionally accepts HTTP Basic authentication so that a brows
 | --- | --- | --- |
 | `bad_request`, `unknown_type`, `script_error` | `400` | Invalid input, unknown envelope type, or JS error |
 | `unauthorized` | `401` | Missing or invalid bearer token |
-| `forbidden` | `403` | Restricted pref or reserved envelope prefix |
-| `not_found` | `404` | Missing app, browser, profile, blob, script, module, or API |
+| `forbidden` | `403` | Restricted pref, reserved envelope prefix, or a missing/invalid CSRF token on an `/admin` form |
+| `not_found` | `404` | Missing app, browser, profile, blob, download, script, module, or API |
 | `conflict` | `409` | Duplicate app/subscription ID, or profile already in use |
 | `too_large` | `413` | Payload exceeds `64 MiB` |
 | `quota_exceeded` | `429` | App quota (`maxBrowsers`, `maxProfiles`, `maxBlobBytes`) or pool exhausted |
@@ -83,7 +83,7 @@ Rotate an app's token (immediately invalidating the previous token).
 ```
 
 ### `POST /v1/admin/apps/{app}/vnc-password`
-Set or regenerate the app's VNC password. Body `{}` generates a new one; `{"password": "<str>"}` sets it (6-64 printable ASCII characters, no spaces). Running browsers keep the old password until they start again (for example `POST /v1/browsers/{b}/restart`).
+Set or regenerate the app's VNC password. Body `{}` generates a new one; `{"password": "<str>"}` sets it (6-64 printable ASCII characters, no spaces). Running browsers keep the old password until they start again (for example `POST /v1/browsers/{b}/restart`, or the Restart button on `/admin`).
 ```json
 { "vncPassword": "<new-password>" }
 ```
@@ -93,13 +93,31 @@ Destroy all running browsers belonging to `{app}` and delete its stored data. Re
 
 ### Admin page (`GET /admin`)
 
-A server-rendered HTML page (no JavaScript) listing browsers and one-click links to their KasmVNC viewers. `GET /` redirects here.
+A server-rendered HTML page (no JavaScript) listing browsers, one-click links to their KasmVNC viewers, their downloaded files, and a restart button for each browser. `GET /` redirects here.
 
 - Without credentials the server answers `401` with a Basic-auth challenge, so a browser shows a login prompt. Enter the token as the **password**.
 - The **admin token** lists every app; an **app token** lists only that app's browsers.
 - For each app the page shows the VNC user name and password. For each browser it shows the state, profile, screen size, an "open" link with the login embedded (`scheme://user:password@host:port/`) and the plain viewer URL. A browser with its own password also shows it.
+- The **Downloads** column lists the browser's finished downloads (see section 4) with a link, the size and, when `FOXTROTD_DOWNLOAD_TTL_S` is not `0`, the time the file expires (UTC).
+- The **Actions** column holds a **Restart** button (a small form).
 - The host in the links is `FOXTROTD_VNC_HOST` if set, otherwise the host of the `/admin` request.
 - Responses carry `Cache-Control: no-store` and `Referrer-Policy: no-referrer`, because the links contain logins.
+
+### `POST /admin/browsers/{b}/restart`
+Restarts one browser, exactly like `POST /v1/browsers/{b}/restart`. It is the target of the Restart form on `/admin`.
+
+- Authentication is the same as for `/admin` (Basic or Bearer, admin token or app token). An app token can only restart its own app's browsers; any other browser answers `404 not_found`.
+- The body is a form (`application/x-www-form-urlencoded`) with one field, `csrf`: an HMAC of the browser id and the token, which the `/admin` page embeds in each form. A missing or wrong value answers `403 forbidden`. Browsers resend cached Basic credentials on cross-site form posts, so the credentials alone are not enough.
+- Success answers `303 See Other` with `Location: /admin`. The request returns once the old processes are stopped and the new ones are started (a few seconds); the browser itself reports `ready` a little later.
+- Open tabs are lost. The profile (also an ephemeral one) and the download directory are kept. Application or browser VNC passwords are re-read.
+- Tokens of the form are tied to the admin token and to the login that rendered the page. Reload `/admin` after rotating either.
+
+### `GET /admin/downloads/{b}/{name}`
+Downloads one finished file of browser `{b}`. This is the link target in the **Downloads** column.
+
+- Authentication and scoping are the same as for `POST /admin/browsers/{b}/restart`.
+- Files that are unfinished (`*.part`), expired, not regular files or symlinks answer `404 not_found`.
+- The response is always `application/octet-stream` with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox` and `Cache-Control: no-store`. `Range` and `HEAD` are not supported.
 
 ---
 
@@ -145,7 +163,7 @@ Launch a new LibreWolf instance. All body fields are optional:
 | `modules` | `array` | Runtime modules to load automatically on connect (see `module.load`, loaded non-persistently). |
 | `resistFingerprinting` | `boolean` | Sets `privacy.resistFingerprinting`. |
 | `dialogs` | `string` | `"native"` (default), `"accept"`, or `"dismiss"` for `alert`/`confirm`/`prompt`. |
-| `downloads` | `string` | `"allow"` (default) or `"deny"`. |
+| `downloads` | `string` | `"allow"` (default) or `"deny"`. Allowed downloads are saved to the browser's download directory and offered for a limited time (see below). |
 | `idleTimeoutS` | `number` | Non-negative seconds with no active WebSocket sessions before auto-stopping. |
 | `vnc` | `boolean \| object` | `true` or `{}` starts a KasmVNC web viewer protected by the app's VNC password. `{"password": "<str>"}` gives this browser its own password (6-64 printable ASCII characters, no spaces). `false`/omitted: no viewer. A viewer can never run without a password. |
 
@@ -176,11 +194,18 @@ States: `starting`, `ready`, `restarting`, `stopped`, `crashed`. Wait until `sta
 ### Other Browser Endpoints
 - `GET /v1/browsers` → `{ "browsers": [<browser>, ...] }`
 - `GET /v1/browsers/{b}` → `{ "browser": <browser> }`
-- `POST /v1/browsers/{b}/restart` → Restarts the browser process group (VNC password changes apply) → `{ "browser": <browser> }`
-- `DELETE /v1/browsers/{b}` → Stops and removes the browser (and ephemeral profile) → `{}`
+- `POST /v1/browsers/{b}/restart` → Restarts the browser process group (VNC password changes apply). Concurrent restarts of the same browser are serialised. → `{ "browser": <browser> }`
+- `DELETE /v1/browsers/{b}` → Stops and removes the browser (and ephemeral profile, and its downloads) → `{}`
 - `GET /v1/browsers/{b}/capabilities` → Returns the browser's `hello` payload (`agent`, `protocol`, `browser`, `api: {methods, events}`, `modules`, `ts`). Returns `503` if not connected yet.
-- `GET /v1/browsers/{b}/downloads` → `{ "downloads": [{ "name": "file.pdf", "size": 4096 }] }`
-- `GET /v1/browsers/{b}/downloads/{name}` → Downloads the file bytes.
+
+### Downloads
+
+Files that the browser downloads are saved to a dedicated directory of that browser (not inside its `$HOME`). They stay available for `FOXTROTD_DOWNLOAD_TTL_S` seconds (default `3600`; `0` keeps them until the browser is removed), counted from the moment the file was finished. The manager deletes expired files every few seconds. Files that are still being written (`*.part`) are not listed.
+
+- `GET /v1/browsers/{b}/downloads` → `{ "downloads": [{ "name": "file.pdf", "size": 4096, "modified": 1710000000.0, "expires": 1710003600.0 }] }`. `modified` is the file's modification time and `expires` is when it will be deleted (omitted when the TTL is `0`). Both are epoch seconds.
+- `GET /v1/browsers/{b}/downloads/{name}` → The file bytes as `application/octet-stream` with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`. Unknown, unfinished, expired and non-regular files answer `404 not_found`. `Range` and `HEAD` are not supported.
+
+The same files are linked from the `/admin` page (see section 2), where the admin token or the app token can fetch them with the page's login.
 
 ---
 
@@ -392,5 +417,6 @@ Events have no `id` field and include `"v": 2`, `"seq": int`, and `"ts": int` (e
    ```
 3. **Wait for readiness**: Poll `GET /v1/browsers/<id>` until `"state": "ready"`, or connect immediately to `ws://localhost:8787/v1/browsers/<id>/session` and wait for `{"type": "browser.state", "state": "ready"}`.
 4. **Drive the browser** over WebSocket, `POST /v1/browsers/<id>/rpc`, or REST (`/v1/browsers/<id>/tabs`, etc.).
-5. **Watch it**: open `http://localhost:8787/admin`, enter the token as the password, and follow the browser's "open" link.
+5. **Watch it**: open `http://localhost:8787/admin`, enter the token as the password, and follow the browser's "open" link. Use the **Restart** button there to restart the browser, and the **Downloads** column to fetch files it downloaded (they expire after `FOXTROTD_DOWNLOAD_TTL_S` seconds).
 6. **Clean up**: `DELETE /v1/browsers/<id>`.
+
