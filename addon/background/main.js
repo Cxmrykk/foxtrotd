@@ -1,7 +1,7 @@
 "use strict";
 
 // Manager-only commands and start-up.
-BD.agentState = { proxyListener: null, downloadListener: null };
+FT.agentState = { proxyListener: null, downloadListener: null };
 
 const dialogsCode = (accept) =>
   `const ok = ${accept ? "true" : "false"};` +
@@ -9,8 +9,8 @@ const dialogsCode = (accept) =>
   `window.confirm = function () { return ok; };` +
   `window.prompt = function (m, d) { return ok ? (d === undefined ? "" : String(d)) : null; };`;
 
-BD.handlers.set("agent.configure", async (m) => {
-  const st = BD.agentState;
+FT.handlers.set("agent.configure", async (m) => {
+  const st = FT.agentState;
 
   if (st.proxyListener) {
     browser.webRequest.onAuthRequired.removeListener(st.proxyListener);
@@ -29,9 +29,9 @@ BD.handlers.set("agent.configure", async (m) => {
     browser.webRequest.onAuthRequired.addListener(st.proxyListener, { urls: ["<all_urls>"] }, ["blocking"]);
   }
 
-  await BD.unregisterScript("agent:dialogs");
+  await FT.unregisterScript("agent:dialogs");
   if (m.dialogs === "accept" || m.dialogs === "dismiss") {
-    await BD.registerScript(
+    await FT.registerScript(
       { matches: ["<all_urls>"], allFrames: true, runAt: "document_start", world: "page", js: dialogsCode(m.dialogs === "accept") },
       { id: "agent:dialogs" }
     );
@@ -51,26 +51,26 @@ BD.handlers.set("agent.configure", async (m) => {
   return {};
 });
 
-BD.handlers.set("session.close", async (m) => {
+FT.handlers.set("session.close", async (m) => {
   if (!m.session) return {};
-  for (const dispose of BD.disposers) {
+  for (const dispose of FT.disposers) {
     try {
       dispose(m.session);
     } catch (e) {
-      console.error("browserd: disposer failed", e);
+      console.error("foxtrotd: disposer failed", e);
     }
   }
   return {};
 });
 
-BD.handlers.set("agent.ping", async () => ({ agent: BD.VERSION, ts: Date.now() }));
+FT.handlers.set("agent.ping", async () => ({ agent: FT.VERSION, ts: Date.now() }));
 
 (async () => {
   try {
-    await BD.restoreScripts();
-    await BD.restoreModules();
+    await FT.restoreScripts();
+    await FT.restoreModules();
   } catch (e) {
-    console.error("browserd: restore failed", e);
+    console.error("foxtrotd: restore failed", e);
   }
-  BD.connect();
+  FT.connect();
 })();

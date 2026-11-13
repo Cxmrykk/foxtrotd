@@ -1,8 +1,8 @@
 "use strict";
 
 // 6.4 Modules: a client's own add-on logic, delivered at runtime.
-BD.modules = new Map(); // name -> record
-BD.MODULES_KEY = "bd:modules";
+FT.modules = new Map(); // name -> record
+FT.MODULES_KEY = "ft:modules";
 
 const newTracker = () => ({
   listeners: [],
@@ -85,21 +85,21 @@ const trackedBrowser = (tr) => {
   return wrap(browser, "");
 };
 
-BD.saveModules = () => {
-  const list = [...BD.modules.values()].filter((r) => r.persist).map((r) => r.def);
-  return browser.storage.local.set({ [BD.MODULES_KEY]: list });
+FT.saveModules = () => {
+  const list = [...FT.modules.values()].filter((r) => r.persist).map((r) => r.def);
+  return browser.storage.local.set({ [FT.MODULES_KEY]: list });
 };
 
-BD.unloadModule = async (name) => {
-  const rec = BD.modules.get(name);
+FT.unloadModule = async (name) => {
+  const rec = FT.modules.get(name);
   if (!rec) return false;
-  BD.modules.delete(name);
+  FT.modules.delete(name);
   const tr = rec.tr;
   const quiet = async (fn) => {
     try {
       await fn();
     } catch (e) {
-      console.warn(`browserd: module ${name} cleanup`, e);
+      console.warn(`foxtrotd: module ${name} cleanup`, e);
     }
   };
   for (const fn of tr.unload) await quiet(fn);
@@ -108,16 +108,16 @@ BD.unloadModule = async (name) => {
   for (const fn of tr.cleanups) await quiet(fn);
   for (const t of tr.timeouts) clearTimeout(t);
   for (const t of tr.intervals) clearInterval(t);
-  if (rec.persist) await BD.saveModules();
+  if (rec.persist) await FT.saveModules();
   return true;
 };
 
-BD.loadModule = async (def, session) => {
+FT.loadModule = async (def, session) => {
   const name = def && def.name;
   if (typeof name !== "string" || !/^[A-Za-z0-9_.-]{1,64}$/.test(name)) {
-    throw new BD.Err("bad_request", "module name must match [A-Za-z0-9_.-]{1,64}");
+    throw new FT.Err("bad_request", "module name must match [A-Za-z0-9_.-]{1,64}");
   }
-  await BD.unloadModule(name); // loading an existing name replaces it
+  await FT.unloadModule(name); // loading an existing name replaces it
   const tr = newTracker();
   const clean = {
     name,
@@ -132,7 +132,7 @@ BD.loadModule = async (def, session) => {
     name,
     config: clean.config,
     emit: (event, data) => {
-      BD.emit("module.event", { module: name, name: event, data: BD.jsonSafe(data) });
+      FT.emit("module.event", { module: name, name: event, data: FT.jsonSafe(data) });
     },
     handle: (method, fn) => {
       rec.handlers.set(method, fn);
@@ -141,7 +141,7 @@ BD.loadModule = async (def, session) => {
       tr.unload.push(fn);
     },
     log: (...args) => {
-      BD.emit("module.log", { module: name, args: BD.jsonSafe(args) });
+      FT.emit("module.log", { module: name, args: FT.jsonSafe(args) });
     },
     storage: {
       get: async (k) => (await browser.storage.local.get(prefix + k))[prefix + k],
@@ -180,57 +180,57 @@ BD.loadModule = async (def, session) => {
     clearInterval(id);
   };
 
-  BD.modules.set(name, rec);
+  FT.modules.set(name, rec);
   try {
     for (const cs of clean.contentScripts) {
-      const id = await BD.registerScript({ ...cs, persist: false }, { module: name });
-      tr.cleanups.push(() => BD.unregisterScript(id));
+      const id = await FT.registerScript({ ...cs, persist: false }, { module: name });
+      tr.cleanups.push(() => FT.unregisterScript(id));
     }
     if (clean.background) {
-      const fn = new BD.AsyncFunction("browser", "module", "setTimeout", "clearTimeout", "setInterval", "clearInterval", clean.background);
+      const fn = new FT.AsyncFunction("browser", "module", "setTimeout", "clearTimeout", "setInterval", "clearInterval", clean.background);
       await fn(trackedBrowser(tr), module, mSetTimeout, mClearTimeout, mSetInterval, mClearInterval);
     }
   } catch (e) {
     rec.persist = false;
-    await BD.unloadModule(name);
-    throw new BD.Err(e.code || "module_error", String((e && e.message) || e));
+    await FT.unloadModule(name);
+    throw new FT.Err(e.code || "module_error", String((e && e.message) || e));
   }
-  if (rec.persist) await BD.saveModules();
+  if (rec.persist) await FT.saveModules();
   return name;
 };
 
-BD.invokeModule = async (name, method, data, sender) => {
-  const rec = BD.modules.get(name);
-  if (!rec) throw new BD.Err("not_found", `module ${name} is not loaded`);
+FT.invokeModule = async (name, method, data, sender) => {
+  const rec = FT.modules.get(name);
+  if (!rec) throw new FT.Err("not_found", `module ${name} is not loaded`);
   const fn = rec.handlers.get(method);
-  if (typeof fn !== "function") throw new BD.Err("not_found", `module ${name} has no handler "${method}"`);
+  if (typeof fn !== "function") throw new FT.Err("not_found", `module ${name} has no handler "${method}"`);
   return fn(data, sender || null);
 };
 
-BD.restoreModules = async () => {
-  const stored = (await browser.storage.local.get(BD.MODULES_KEY))[BD.MODULES_KEY] || [];
+FT.restoreModules = async () => {
+  const stored = (await browser.storage.local.get(FT.MODULES_KEY))[FT.MODULES_KEY] || [];
   for (const def of stored) {
     try {
-      await BD.loadModule(def, null);
+      await FT.loadModule(def, null);
     } catch (e) {
-      console.error("browserd: could not restore module", def && def.name, e);
+      console.error("foxtrotd: could not restore module", def && def.name, e);
     }
   }
 };
 
-BD.handlers.set("module.load", async (m) => ({ module: await BD.loadModule(m, m.session) }));
+FT.handlers.set("module.load", async (m) => ({ module: await FT.loadModule(m, m.session) }));
 
-BD.handlers.set("module.unload", async (m) => {
-  if (!(await BD.unloadModule(m.name))) throw new BD.Err("not_found", "module is not loaded");
+FT.handlers.set("module.unload", async (m) => {
+  if (!(await FT.unloadModule(m.name))) throw new FT.Err("not_found", "module is not loaded");
   return {};
 });
 
-BD.handlers.set("module.call", async (m) => ({
-  result: BD.jsonSafe(await BD.invokeModule(m.name, m.method, m.data, null)),
+FT.handlers.set("module.call", async (m) => ({
+  result: FT.jsonSafe(await FT.invokeModule(m.name, m.method, m.data, null)),
 }));
 
-BD.handlers.set("module.list", async () => ({
-  modules: [...BD.modules.values()].map((r) => ({
+FT.handlers.set("module.list", async () => ({
+  modules: [...FT.modules.values()].map((r) => ({
     name: r.name,
     persist: r.persist,
     loadedAt: r.loadedAt,

@@ -1,9 +1,9 @@
 "use strict";
 
 // Content script: runs in every frame at document_start. Serves page.*
-// commands and gives client content-world code its `browserd` object.
+// commands and gives client content-world code its `foxtrotd` object.
 (() => {
-  if (globalThis.__browserd) return;
+  if (globalThis.__foxtrotd) return;
 
   const AsyncFunction = (async () => {}).constructor;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -82,7 +82,7 @@
     if (dead) return;
     let p;
     try {
-      p = browser.runtime.connect({ name: "browserd" });
+      p = browser.runtime.connect({ name: "foxtrotd" });
     } catch (e) {
       dead = true; // the add-on was unloaded
       return;
@@ -133,7 +133,7 @@
     }
   }
 
-  // The `browserd` object handed to client content-world code.
+  // The `foxtrotd` object handed to client content-world code.
   function api(owner) {
     return Object.freeze({
       emit(name, data) {
@@ -168,8 +168,8 @@
         }
       }
       const tok = token();
-      const evStart = `bd:s:${tok}`;
-      const evDone = `bd:d:${tok}`;
+      const evStart = `ft:s:${tok}`;
+      const evDone = `ft:d:${tok}`;
       const argJson = JSON.stringify(args === undefined ? null : args);
       const tail = wantResult
         ? `.then(v=>d({ok:true,value:v===undefined?null:v}),e=>d({ok:false,error:{message:String((e&&e.message)||e)}}));`
@@ -666,6 +666,6 @@
     },
   };
 
-  globalThis.__browserd = Object.freeze({ api, injectPage, safe });
+  globalThis.__foxtrotd = Object.freeze({ api, injectPage, safe });
   connect();
 })();

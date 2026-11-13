@@ -1,7 +1,7 @@
 "use strict";
 
 // (tabId, frameId) -> port map and request/response to content scripts.
-BD.frames = {
+FT.frames = {
   ports: new Map(),
   waiters: new Map(),
   pending: new Map(),
@@ -31,14 +31,14 @@ BD.frames = {
           if (i >= 0) cur.splice(i, 1);
           if (!cur.length) this.waiters.delete(k);
         }
-        reject(new BD.Err("no_frame", `no content script in tab ${tabId} frame ${frameId} (privileged page or still loading)`));
+        reject(new FT.Err("no_frame", `no content script in tab ${tabId} frame ${frameId} (privileged page or still loading)`));
       }, waitMs);
       list.push(waiter);
     });
   },
 
   async call(tabId, frameId, type, params, timeoutMs) {
-    if (typeof tabId !== "number") throw new BD.Err("bad_request", "tabId required");
+    if (typeof tabId !== "number") throw new FT.Err("bad_request", "tabId required");
     const fid = typeof frameId === "number" ? frameId : 0;
     const budget = typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : 30000;
     const entry = await this.getPort(tabId, fid, Math.min(budget, 10000));
@@ -52,7 +52,7 @@ BD.frames = {
       // One second of slack so the content script's own timeout reports first.
       const timer = setTimeout(() => {
         done();
-        reject(new BD.Err("timeout", `${type} did not finish in ${budget} ms`));
+        reject(new FT.Err("timeout", `${type} did not finish in ${budget} ms`));
       }, budget + 1000);
       this.pending.set(rid, {
         resolve: (v) => {
@@ -69,7 +69,7 @@ BD.frames = {
         entry.port.postMessage({ t: "cmd", rid, type, params: params || {} });
       } catch (e) {
         done();
-        reject(new BD.Err("no_frame", String(e.message || e)));
+        reject(new FT.Err("no_frame", String(e.message || e)));
       }
     });
   },
@@ -80,14 +80,14 @@ BD.frames = {
       const p = this.pending.get(m.rid);
       if (!p) return;
       if (m.ok) p.resolve(m.value);
-      else p.reject(new BD.Err((m.error && m.error.code) || "exception", (m.error && m.error.message) || "content script error"));
+      else p.reject(new FT.Err((m.error && m.error.code) || "exception", (m.error && m.error.message) || "content script error"));
     } else if (m.t === "emit" && this.onEmit) {
       this.onEmit(entry, m);
     } else if (m.t === "call" && this.onCall) {
       Promise.resolve()
         .then(() => this.onCall(entry, m))
         .then(
-          (value) => ({ t: "callres", cid: m.cid, ok: true, value: BD.jsonSafe(value) }),
+          (value) => ({ t: "callres", cid: m.cid, ok: true, value: FT.jsonSafe(value) }),
           (e) => ({ t: "callres", cid: m.cid, ok: false, error: String((e && e.message) || e) })
         )
         .then((res) => {
@@ -102,8 +102,8 @@ BD.frames = {
 };
 
 browser.runtime.onConnect.addListener((port) => {
-  if (port.name !== "browserd" || !port.sender || !port.sender.tab) return;
-  const F = BD.frames;
+  if (port.name !== "foxtrotd" || !port.sender || !port.sender.tab) return;
+  const F = FT.frames;
   const tabId = port.sender.tab.id;
   const frameId = port.sender.frameId || 0;
   const k = F.key(tabId, frameId);
@@ -114,7 +114,7 @@ browser.runtime.onConnect.addListener((port) => {
     if (F.ports.get(k) === entry) F.ports.delete(k);
     for (const rid of [...entry.rids]) {
       const p = F.pending.get(rid);
-      if (p) p.reject(new BD.Err("navigated", "the document went away before replying"));
+      if (p) p.reject(new FT.Err("navigated", "the document went away before replying"));
     }
   });
   const waiters = F.waiters.get(k);

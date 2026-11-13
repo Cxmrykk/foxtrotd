@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""browserd native messaging host.
+"""foxtrotd native messaging host.
 
 Spawned by the browser when the agent add-on calls runtime.connectNative.
 Bridges the browser's stdio (4-byte native-endian length + UTF-8 JSON) to a
-Unix stream socket (one JSON object per line) at $BROWSERD_SOCKET.
+Unix stream socket (one JSON object per line) at $FOXTROTD_SOCKET.
 
 Replies go to the socket client that sent the matching id; events (no id) go
 to every client. The last `hello` is replayed to clients that connect later.
@@ -206,9 +206,9 @@ class Host:
 
 
 def main():
-    path = os.environ.get("BROWSERD_SOCKET")
+    path = os.environ.get("FOXTROTD_SOCKET")
     if not path:
-        sys.stderr.write("browserd_host: BROWSERD_SOCKET is not set\n")
+        sys.stderr.write("foxtrotd_host: FOXTROTD_SOCKET is not set\n")
         return 1
     host = Host(path)
     signal.signal(signal.SIGTERM, lambda *_: host.shutdown())

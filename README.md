@@ -1,4 +1,4 @@
-# browserd
+# Foxtrot (`foxtrotd`)
 
 Remote, headful LibreWolf browsers behind one HTTP + WebSocket API, driven only
 by a sideloaded WebExtension and a native messaging host. No CDP, WebDriver,
@@ -8,7 +8,7 @@ BiDi or Marionette. The design is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ```sh
 cp .env.example .env
-# set BROWSERD_ADMIN_TOKEN in .env (e.g. openssl rand -hex 32)
+# set FOXTROTD_ADMIN_TOKEN in .env (e.g. openssl rand -hex 32)
 docker compose up --build
 ```
 
@@ -16,7 +16,7 @@ Create an app (tenant); the token is shown once:
 
 ```sh
 curl -s -X POST localhost:8787/v1/admin/apps \
-  -H "Authorization: Bearer $BROWSERD_ADMIN_TOKEN" \
+  -H "Authorization: Bearer $FOXTROTD_ADMIN_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"name":"demo","quotas":{"maxBrowsers":4}}'
 ```
@@ -41,14 +41,14 @@ Copy `.env.example` to `.env`. Process environment variables override `.env`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `BROWSERD_ADMIN_TOKEN` | generated, logged once | admin bearer token |
+| `FOXTROTD_ADMIN_TOKEN` | generated, logged once | admin bearer token |
 | `ISOLATION` | `shared` | `shared` or `uid` (one uid per browser; container must start as root) |
-| `BROWSERD_HOST` / `BROWSERD_PORT` | `0.0.0.0` / `8787` | listen address |
-| `BROWSERD_DATA` / `BROWSERD_RUN` | `/data` / `/run/browserd` | state and runtime directories |
-| `BROWSERD_UID_BASE` / `BROWSERD_UID_COUNT` | `20000` / `64` | uid pool for `ISOLATION=uid` |
-| `BROWSERD_VNC_PORT_BASE` / `BROWSERD_VNC_PORT_COUNT` | `5900` / `64` | VNC port pool |
-| `BROWSERD_BROWSER_ENV` | empty | extra `K=V,K=V` environment for LibreWolf |
-| `BROWSERD_EVENT_BUFFER` | `2000` | events kept per browser for `?since=` |
+| `FOXTROTD_HOST` / `FOXTROTD_PORT` | `0.0.0.0` / `8787` | listen address |
+| `FOXTROTD_DATA` / `FOXTROTD_RUN` | `/data` / `/run/foxtrotd` | state and runtime directories |
+| `FOXTROTD_UID_BASE` / `FOXTROTD_UID_COUNT` | `20000` / `64` | uid pool for `ISOLATION=uid` |
+| `FOXTROTD_VNC_PORT_BASE` / `FOXTROTD_VNC_PORT_COUNT` | `5900` / `64` | VNC port pool |
+| `FOXTROTD_BROWSER_ENV` | empty | extra `K=V,K=V` environment for LibreWolf |
+| `FOXTROTD_EVENT_BUFFER` | `2000` | events kept per browser for `?since=` |
 
 ## Envelope cheat sheet
 
@@ -63,7 +63,7 @@ Code strings are function bodies (use `return`, `await` is allowed).
 | `ext.call` / `ext.subscribe` / `ext.unsubscribe` / `ext.event.reply` / `ext.eval` | `api`, `args`, `blocking`, `timeoutMs`, `onTimeout`, `persist`, `sub`, `callId`, `result`, `code` |
 | `tab.exec` | `tabId`, `frameId`, `world` (`content`,`page`), `code`, `args` |
 | `script.register,unregister,list` | `matches`, `js`, `runAt`, `world`, `allFrames`, `persist`, `script` |
-| `script.call.reply` | `callId`, `result` or `error` (answers `browserd.call` from content code) |
+| `script.call.reply` | `callId`, `result` or `error` (answers `foxtrotd.call` from content code) |
 | `module.load,unload,call,list` | `name`, `background`, `contentScripts`, `config`, `persist`, `method`, `data` |
 | `input.move,click,down,up,type,key,scroll,drag,calibrate` | `tabId`+`selector`, or `x`,`y` (viewport), or `screenX`,`screenY` |
 

@@ -1,5 +1,5 @@
 [project]
-name = "browserd"
+name = "foxtrotd"
 version = "0.1.0"
 description = "Remote LibreWolf browsers driven through a WebExtension"
 requires-python = ">=3.11"

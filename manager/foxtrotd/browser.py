@@ -21,7 +21,7 @@ from .errors import Problem
 from .input import Input
 from .store import check_name
 
-log = logging.getLogger("browserd.browser")
+log = logging.getLogger("foxtrotd.browser")
 
 LINE_LIMIT = 256 * 1024 * 1024
 MAX_TIMEOUT_MS = 10 * 60 * 1000
@@ -363,7 +363,7 @@ class Browser:
         await asyncio.sleep(0.3)
         env = {
             "DISPLAY": self.display,
-            "BROWSERD_SOCKET": str(self.socket),
+            "FOXTROTD_SOCKET": str(self.socket),
             "XDG_RUNTIME_DIR": str(self.run),
             "MOZ_CRASHREPORTER_DISABLE": "1",
             "MOZ_ENABLE_WAYLAND": "0",

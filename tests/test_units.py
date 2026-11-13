@@ -2,10 +2,10 @@ import base64
 
 import pytest
 
-from browserd import provision
-from browserd.config import Config
-from browserd.errors import Problem
-from browserd.store import Store
+from foxtrotd import provision
+from foxtrotd.config import Config
+from foxtrotd.errors import Problem
+from foxtrotd.store import Store
 
 
 def make_store(tmp_path):

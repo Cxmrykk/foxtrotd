@@ -1,10 +1,10 @@
 {
   "manifest_version": 2,
-  "name": "browserd agent",
+  "name": "foxtrotd agent",
   "version": "0.1.0",
-  "description": "Generic remote-control agent for browserd. Contains no application logic.",
+  "description": "Generic remote-control agent for Foxtrot (foxtrotd). Contains no application logic.",
   "browser_specific_settings": {
-    "gecko": { "id": "agent@browserd", "strict_min_version": "128.0" }
+    "gecko": { "id": "agent@foxtrotd", "strict_min_version": "128.0" }
   },
   "background": { "page": "background.html", "persistent": true },
   "content_security_policy": "script-src 'self' 'unsafe-eval'; object-src 'self'",

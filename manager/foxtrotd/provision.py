@@ -139,11 +139,11 @@ def format_pref(value) -> str:
 def write_prefs(profile: Path, home: Path, prefs: dict):
     """user.js for the profile, and the overrides .cfg that beats LibreWolf's defaults."""
     lines = [f"user_pref({json.dumps(k)}, {format_pref(v)});" for k, v in sorted(prefs.items())]
-    (profile / "user.js").write_text("// written by browserd on every start\n" + "\n".join(lines) + "\n")
+    (profile / "user.js").write_text("// written by foxtrotd on every start\n" + "\n".join(lines) + "\n")
     cfg_dir = home / ".librewolf"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     lines = [f"pref({json.dumps(k)}, {format_pref(v)});" for k, v in sorted(prefs.items())]
-    (cfg_dir / "librewolf.overrides.cfg").write_text("// written by browserd on every start\n" + "\n".join(lines) + "\n")
+    (cfg_dir / "librewolf.overrides.cfg").write_text("// written by foxtrotd on every start\n" + "\n".join(lines) + "\n")
 
 
 def xpi_gecko_id(path: Path):
@@ -183,7 +183,7 @@ def clean_locks(profile: Path):
 def write_native_manifest(home: Path, cfg):
     manifest = {
         "name": cfg.native_host_name,
-        "description": "browserd native messaging host",
+        "description": "foxtrotd native messaging host",
         "path": str(cfg.native_host),
         "type": "stdio",
         "allowed_extensions": [cfg.addon_id],

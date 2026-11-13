@@ -1,6 +1,6 @@
-# browserd API Reference
+# foxtrotd API Reference
 
-This document describes how to connect to and drive a running `browserd` instance (default listen address: `http://localhost:8787`, protocol version `2`).
+This document describes how to connect to and drive a running `foxtrotd` (Foxtrot) instance (default listen address: `http://localhost:8787`, protocol version `2`).
 
 ---
 
@@ -10,7 +10,7 @@ This document describes how to connect to and drive a running `browserd` instanc
 
 Two bearer token tiers are used:
 
-- **Admin token** (`BROWSERD_ADMIN_TOKEN`): Required for `/v1/admin/*` endpoints.
+- **Admin token** (`FOXTROTD_ADMIN_TOKEN`): Required for `/v1/admin/*` endpoints.
 - **App token** (issued when creating an app or rotating its token): Required for `/v1/browsers*`, `/v1/profiles*`, and `/v1/blobs*`.
 
 Pass the token in the `Authorization` header:
@@ -165,7 +165,7 @@ States: `starting`, `ready`, `restarting`, `stopped`, `crashed`. Wait until `sta
 Three transport options are available per browser `{b}`:
 
 ### A. WebSocket Session (`GET /v1/browsers/{b}/session`)
-Recommended for full functionality (events, blocking `webRequest` interception, `browserd.call`, and reconnect replay).
+Recommended for full functionality (events, blocking `webRequest` interception, `foxtrotd.call`, and reconnect replay).
 
 - Optional query parameter: `?since=<seq>` replays buffered broadcast events with `seq > since` (default buffer: last `2000` events).
 - Can be opened while the browser is still `starting`.
@@ -286,13 +286,13 @@ Code strings are async function bodies (use `return` and `await`).
 
 - **`tab.exec`** (and **`page.eval`**):
   `{ "tabId": int, "code": str, "args"?: any, "world"?: "content"|"page" (default "content"), "frameId"?: int (default 0), "runAt"?: "document_start"|"document_end"|"document_idle", "timeoutMs"?: int }` → `{ "result": any }`
-  - `world: "content"` runs in the extension content script world with arguments `(args, browserd)`:
-    - `browserd.emit(name, data)` fires a `script.event`.
-    - `await browserd.call(name, data)` fires a `script.call` and awaits `script.call.reply` from the client (30 s timeout).
+  - `world: "content"` runs in the extension content script world with arguments `(args, foxtrotd)`:
+    - `foxtrotd.emit(name, data)` fires a `script.event`.
+    - `await foxtrotd.call(name, data)` fires a `script.call` and awaits `script.call.reply` from the client (30 s timeout).
   - `world: "page"` runs in the page's `MAIN` JS world with `(args)` (falling back to `<script>` / `blob:` injection if page CSP blocks `new Function`).
 - **`script.register`**:
   `{ "matches": [str], "js": str, "world"?: "content"|"page", "runAt"?: str, "allFrames"?: bool, "excludeMatches"?: [str], "persist"?: bool }` → `{ "script": "<id>" }`
-  - In `content` world, `js` receives `(browserd)`.
+  - In `content` world, `js` receives `(foxtrotd)`.
   - If `persist: true`, saved in `browser.storage.local` across restarts (not tied to session).
 - **`script.unregister`**: `{ "script": str }` → `{}`
 - **`script.list`**: `{}` → `{ "scripts": [{ "script", "module", "persist", "matches", "runAt", "world" }] }`
@@ -343,8 +343,8 @@ Events have no `id` field and include `"v": 2`, `"seq": int`, and `"ts": int` (e
 | `browser.state` | `state`, `error?` | Browser lifecycle transition (`starting`, `ready`, `restarting`, `stopped`, `crashed`) |
 | `hello` | `agent`, `protocol`, `browser`, `api`, `modules` | Sent when the add-on connects and reflects `browser.*` APIs |
 | `ext.event` | `sub`, `api`, `args`, `callId?`, `deadlineMs?` | Event from `ext.subscribe` (`callId` present when `blocking: true`) |
-| `script.event` | `name`, `data`, `tabId`, `frameId`, `url`, `script?` | Emitted by `browserd.emit(...)` in content scripts |
-| `script.call` | `name`, `data`, `tabId`, `frameId`, `url`, `script?`, `callId`, `deadlineMs` | Blocking call from `browserd.call(...)`; reply with `script.call.reply` |
+| `script.event` | `name`, `data`, `tabId`, `frameId`, `url`, `script?` | Emitted by `foxtrotd.emit(...)` in content scripts |
+| `script.call` | `name`, `data`, `tabId`, `frameId`, `url`, `script?`, `callId`, `deadlineMs` | Blocking call from `foxtrotd.call(...)`; reply with `script.call.reply` |
 | `module.event` | `module`, `name`, `data`, `tabId?`, `frameId?`, `url?` | Emitted by `module.emit(...)` or module content scripts |
 | `module.log` | `module`, `args` | Emitted by `module.log(...)` |
 
@@ -355,7 +355,7 @@ Events have no `id` field and include `"v": 2`, `"seq": int`, and `"ts": int` (e
 1. **Create an app** (one-time, using admin token):
    ```sh
    curl -s -X POST http://localhost:8787/v1/admin/apps \
-     -H "Authorization: Bearer $BROWSERD_ADMIN_TOKEN" \
+     -H "Authorization: Bearer $FOXTROTD_ADMIN_TOKEN" \
      -H "Content-Type: application/json" \
      -d '{"name":"demo"}'
    ```

@@ -1,16 +1,16 @@
 services:
-  browserd:
+  foxtrotd:
     build: .
-    image: browserd:latest
+    image: foxtrotd:latest
     env_file:
       - .env
     ports:
-      - "${BROWSERD_PORT:-8787}:${BROWSERD_PORT:-8787}"
+      - "${FOXTROTD_PORT:-8787}:${FOXTROTD_PORT:-8787}"
       # - "5900-5963:5900-5963"   # only if browsers are created with "vnc"
     volumes:
-      - browserd-data:/data
+      - foxtrotd-data:/data
     shm_size: "2gb"
     restart: unless-stopped
 
 volumes:
-  browserd-data:
+  foxtrotd-data:

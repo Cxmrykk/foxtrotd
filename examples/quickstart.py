@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Create a browser, open a page, read its title, block images, take a screenshot.
 
-    BROWSERD_URL=http://localhost:8787 BROWSERD_TOKEN=<app token> python3 examples/quickstart.py
+    FOXTROTD_URL=http://localhost:8787 FOXTROTD_TOKEN=<app token> python3 examples/quickstart.py
 """
 import asyncio
 import base64
@@ -11,8 +11,8 @@ import uuid
 
 import aiohttp
 
-BASE = os.environ.get("BROWSERD_URL", "http://localhost:8787")
-TOKEN = os.environ["BROWSERD_TOKEN"]
+BASE = os.environ.get("FOXTROTD_URL", "http://localhost:8787")
+TOKEN = os.environ["FOXTROTD_TOKEN"]
 
 
 class Session:

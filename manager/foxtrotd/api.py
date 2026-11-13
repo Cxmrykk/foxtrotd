@@ -17,7 +17,7 @@ from .browser import Registry, Session
 from .errors import Problem
 from .store import Store, check_name
 
-log = logging.getLogger("browserd.api")
+log = logging.getLogger("foxtrotd.api")
 
 PAGE_ACTIONS = {"query", "click", "type", "press", "scroll", "select", "upload", "wait_for", "text", "html", "eval"}
 ENVELOPE_KEYS = ("v", "type", "id")

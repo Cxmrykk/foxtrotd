@@ -1,20 +1,20 @@
 "use strict";
 
 // 6.3 Code execution: tab.exec, page.eval and registered scripts.
-BD.scripts = new Map(); // id -> {id, def, session, module, persist, handle}
-BD.SCRIPTS_KEY = "bd:scripts";
+FT.scripts = new Map(); // id -> {id, def, session, module, persist, handle}
+FT.SCRIPTS_KEY = "ft:scripts";
 
 const unwrapExec = (r) => {
-  if (!r || typeof r !== "object") throw new BD.Err("script_error", "script produced no result");
-  if (!r.ok) throw new BD.Err("script_error", (r.error && r.error.message) || "script failed");
+  if (!r || typeof r !== "object") throw new FT.Err("script_error", "script produced no result");
+  if (!r.ok) throw new FT.Err("script_error", (r.error && r.error.message) || "script failed");
   return { result: r.value === undefined ? null : r.value };
 };
 
-BD.execContent = async (m) => {
+FT.execContent = async (m) => {
   const owner = `s:${m.session || ""}`;
   const code =
-    `(async () => { try { return { ok: true, value: __browserd.safe(await (async (args, browserd) => {${m.code}\n})(` +
-    `${JSON.stringify(m.args === undefined ? null : m.args)}, __browserd.api(${JSON.stringify(owner)}))) }; } ` +
+    `(async () => { try { return { ok: true, value: __foxtrotd.safe(await (async (args, foxtrotd) => {${m.code}\n})(` +
+    `${JSON.stringify(m.args === undefined ? null : m.args)}, __foxtrotd.api(${JSON.stringify(owner)}))) }; } ` +
     `catch (e) { return { ok: false, error: { message: String((e && e.message) || e), stack: String((e && e.stack) || "") } }; } })()`;
   let results;
   try {
@@ -24,13 +24,13 @@ BD.execContent = async (m) => {
       runAt: m.runAt || "document_idle",
     });
   } catch (e) {
-    throw new BD.Err("script_error", String(e.message || e));
+    throw new FT.Err("script_error", String(e.message || e));
   }
   return unwrapExec(results && results[0]);
 };
 
 // Runs inside the page's own JS world. Must be self-contained.
-function bdPageRunner(code, args) {
+function ftPageRunner(code, args) {
   let fn;
   try {
     fn = new Function("args", `return (async () => {${code}\n})();`);
@@ -50,7 +50,7 @@ function bdPageRunner(code, args) {
   );
 }
 
-BD.execPage = async (m) => {
+FT.execPage = async (m) => {
   const frameId = m.frameId || 0;
   let results;
   try {
@@ -58,49 +58,49 @@ BD.execPage = async (m) => {
       target: { tabId: m.tabId, frameIds: [frameId] },
       world: "MAIN",
       injectImmediately: true,
-      func: bdPageRunner,
+      func: ftPageRunner,
       args: [m.code, m.args === undefined ? null : m.args],
     });
   } catch (e) {
-    throw new BD.Err("script_error", String(e.message || e));
+    throw new FT.Err("script_error", String(e.message || e));
   }
   const first = results && results[0];
-  if (first && first.error) throw new BD.Err("script_error", String(first.error.message || first.error));
+  if (first && first.error) throw new FT.Err("script_error", String(first.error.message || first.error));
   const r = first && first.result;
   if (r && r.csp) {
     // The page's CSP forbids compiling strings. Fall back to a script element
     // whose load is attributed to the add-on.
-    const value = await BD.frames.call(m.tabId, frameId, "inject", { code: m.code, args: m.args, timeoutMs: m.timeoutMs }, m.timeoutMs);
+    const value = await FT.frames.call(m.tabId, frameId, "inject", { code: m.code, args: m.args, timeoutMs: m.timeoutMs }, m.timeoutMs);
     return { result: value === undefined ? null : value };
   }
   return unwrapExec(r);
 };
 
 const execHandler = (m) => {
-  if (typeof m.tabId !== "number") throw new BD.Err("bad_request", "tabId required");
-  if (typeof m.code !== "string") throw new BD.Err("bad_request", "code required");
-  return m.world === "page" ? BD.execPage(m) : BD.execContent(m);
+  if (typeof m.tabId !== "number") throw new FT.Err("bad_request", "tabId required");
+  if (typeof m.code !== "string") throw new FT.Err("bad_request", "code required");
+  return m.world === "page" ? FT.execPage(m) : FT.execContent(m);
 };
-BD.handlers.set("tab.exec", async (m) => execHandler(m));
-BD.handlers.set("page.eval", async (m) => execHandler(m));
+FT.handlers.set("tab.exec", async (m) => execHandler(m));
+FT.handlers.set("page.eval", async (m) => execHandler(m));
 
 // ---- registered scripts -----------------------------------------------------
 
-BD.saveScripts = () => {
-  const list = [...BD.scripts.values()].filter((r) => r.persist).map((r) => ({ id: r.id, def: r.def }));
-  return browser.storage.local.set({ [BD.SCRIPTS_KEY]: list });
+FT.saveScripts = () => {
+  const list = [...FT.scripts.values()].filter((r) => r.persist).map((r) => ({ id: r.id, def: r.def }));
+  return browser.storage.local.set({ [FT.SCRIPTS_KEY]: list });
 };
 
 // owner: {session?, module?, id?}. Returns the script id.
-BD.registerScript = async (def, owner) => {
-  if (!def || !Array.isArray(def.matches) || !def.matches.length) throw new BD.Err("bad_request", "matches required");
-  if (typeof def.js !== "string") throw new BD.Err("bad_request", "js required");
+FT.registerScript = async (def, owner) => {
+  if (!def || !Array.isArray(def.matches) || !def.matches.length) throw new FT.Err("bad_request", "matches required");
+  if (typeof def.js !== "string") throw new FT.Err("bad_request", "js required");
   try {
-    new BD.AsyncFunction(def.js); // syntax check only
+    new FT.AsyncFunction(def.js); // syntax check only
   } catch (e) {
-    throw new BD.Err("script_error", String(e.message || e));
+    throw new FT.Err("script_error", String(e.message || e));
   }
-  const id = (owner && owner.id) || BD.uuid();
+  const id = (owner && owner.id) || FT.uuid();
   const world = def.world === "page" ? "page" : "content";
   const clean = {
     matches: def.matches,
@@ -114,8 +114,8 @@ BD.registerScript = async (def, owner) => {
   // strings, so page-world scripts are bootstrapped from a content-world stub.
   const code =
     world === "page"
-      ? `__browserd.injectPage(${JSON.stringify(def.js)}, null, false).catch((e) => console.error("browserd script", e));`
-      : `(async function (browserd) {${def.js}\n})(__browserd.api(${JSON.stringify(`r:${id}`)})).catch((e) => console.error("browserd script", e));`;
+      ? `__foxtrotd.injectPage(${JSON.stringify(def.js)}, null, false).catch((e) => console.error("foxtrotd script", e));`
+      : `(async function (foxtrotd) {${def.js}\n})(__foxtrotd.api(${JSON.stringify(`r:${id}`)})).catch((e) => console.error("foxtrotd script", e));`;
   const options = {
     matches: clean.matches,
     allFrames: clean.allFrames,
@@ -128,10 +128,10 @@ BD.registerScript = async (def, owner) => {
   try {
     handle = await browser.contentScripts.register(options);
   } catch (e) {
-    throw new BD.Err("bad_request", String(e.message || e));
+    throw new FT.Err("bad_request", String(e.message || e));
   }
   const persist = !!def.persist && !(owner && owner.module);
-  BD.scripts.set(id, {
+  FT.scripts.set(id, {
     id,
     def: clean,
     handle,
@@ -139,89 +139,89 @@ BD.registerScript = async (def, owner) => {
     module: (owner && owner.module) || null,
     session: persist ? null : (owner && owner.session) || null,
   });
-  if (persist) await BD.saveScripts();
+  if (persist) await FT.saveScripts();
   return id;
 };
 
-BD.unregisterScript = async (id) => {
-  const rec = BD.scripts.get(id);
+FT.unregisterScript = async (id) => {
+  const rec = FT.scripts.get(id);
   if (!rec) return false;
-  BD.scripts.delete(id);
+  FT.scripts.delete(id);
   try {
     await rec.handle.unregister();
   } catch (e) {
-    console.warn("browserd: unregister failed", e);
+    console.warn("foxtrotd: unregister failed", e);
   }
-  if (rec.persist) await BD.saveScripts();
+  if (rec.persist) await FT.saveScripts();
   return true;
 };
 
-BD.restoreScripts = async () => {
-  const stored = (await browser.storage.local.get(BD.SCRIPTS_KEY))[BD.SCRIPTS_KEY] || [];
+FT.restoreScripts = async () => {
+  const stored = (await browser.storage.local.get(FT.SCRIPTS_KEY))[FT.SCRIPTS_KEY] || [];
   for (const item of stored) {
     try {
-      await BD.registerScript({ ...item.def, persist: true }, { id: item.id });
+      await FT.registerScript({ ...item.def, persist: true }, { id: item.id });
     } catch (e) {
-      console.error("browserd: could not restore script", item.id, e);
+      console.error("foxtrotd: could not restore script", item.id, e);
     }
   }
 };
 
-BD.handlers.set("script.register", async (m) => ({ script: await BD.registerScript(m, { session: m.session }) }));
+FT.handlers.set("script.register", async (m) => ({ script: await FT.registerScript(m, { session: m.session }) }));
 
-BD.handlers.set("script.unregister", async (m) => {
-  const rec = BD.scripts.get(m.script);
-  if (!rec || rec.module || String(m.script).startsWith("agent:")) throw new BD.Err("not_found", "unknown script");
-  await BD.unregisterScript(m.script);
+FT.handlers.set("script.unregister", async (m) => {
+  const rec = FT.scripts.get(m.script);
+  if (!rec || rec.module || String(m.script).startsWith("agent:")) throw new FT.Err("not_found", "unknown script");
+  await FT.unregisterScript(m.script);
   return {};
 });
 
-BD.handlers.set("script.list", async () => ({
-  scripts: [...BD.scripts.values()]
+FT.handlers.set("script.list", async () => ({
+  scripts: [...FT.scripts.values()]
     .filter((r) => !r.id.startsWith("agent:"))
     .map((r) => ({ script: r.id, module: r.module, persist: r.persist, matches: r.def.matches, runAt: r.def.runAt, world: r.def.world })),
 }));
 
-BD.handlers.set("script.call.reply", BD.replyHandler);
+FT.handlers.set("script.call.reply", FT.replyHandler);
 
-BD.disposers.push((session) => {
-  for (const rec of [...BD.scripts.values()]) {
-    if (rec.session === session && !rec.persist && !rec.module) BD.unregisterScript(rec.id);
+FT.disposers.push((session) => {
+  for (const rec of [...FT.scripts.values()]) {
+    if (rec.session === session && !rec.persist && !rec.module) FT.unregisterScript(rec.id);
   }
 });
 
-// ---- browserd.emit / browserd.call from content-world code --------------------
+// ---- foxtrotd.emit / foxtrotd.call from content-world code --------------------
 
 const resolveOwner = (tag) => {
   if (typeof tag !== "string") return null;
   if (tag.startsWith("s:")) return { session: tag.slice(2) || null };
   if (tag.startsWith("r:")) {
-    const rec = BD.scripts.get(tag.slice(2));
+    const rec = FT.scripts.get(tag.slice(2));
     if (!rec) return null;
     return rec.module ? { module: rec.module, script: rec.id } : { session: rec.session, script: rec.id };
   }
   return null;
 };
 
-BD.frames.onEmit = (entry, m) => {
+FT.frames.onEmit = (entry, m) => {
   const owner = resolveOwner(m.owner);
   if (!owner) return;
   const where = { tabId: entry.tabId, frameId: entry.frameId, url: entry.url };
   if (owner.module) {
-    BD.emit("module.event", { module: owner.module, name: m.name, data: m.data, ...where });
+    FT.emit("module.event", { module: owner.module, name: m.name, data: m.data, ...where });
   } else {
     const fields = { name: m.name, data: m.data, ...where };
     if (owner.script) fields.script = owner.script;
-    BD.emit("script.event", fields, owner.session);
+    FT.emit("script.event", fields, owner.session);
   }
 };
 
-BD.frames.onCall = (entry, m) => {
+FT.frames.onCall = (entry, m) => {
   const owner = resolveOwner(m.owner);
   if (!owner) throw new Error("the owner of this script is gone");
   const where = { tabId: entry.tabId, frameId: entry.frameId, url: entry.url };
-  if (owner.module) return BD.invokeModule(owner.module, m.name, m.data, where);
+  if (owner.module) return FT.invokeModule(owner.module, m.name, m.data, where);
   const fields = { name: m.name, data: m.data, ...where };
   if (owner.script) fields.script = owner.script;
-  return BD.askClient(owner.session, "script.call", fields, 30000, undefined, true);
+  return FT.askClient(owner.session, "script.call", fields, 30000, undefined, true);
 };

@@ -2,7 +2,7 @@ FROM debian:bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
-    PYTHONPATH=/opt/browserd/manager \
+    PYTHONPATH=/opt/foxtrotd/manager \
     LANG=C.UTF-8
 
 # LibreWolf comes from its own apt repository, enabled through extrepo.
@@ -17,18 +17,18 @@ RUN apt-get update \
       fonts-liberation fonts-dejavu-core fonts-noto-core fonts-noto-color-emoji \
  && rm -rf /var/lib/apt/lists/*
 
-RUN useradd --system --create-home --home-dir /home/browserd --shell /usr/sbin/nologin browserd
+RUN useradd --system --create-home --home-dir /home/foxtrotd --shell /usr/sbin/nologin foxtrotd
 
-COPY addon /opt/browserd/addon
-RUN cd /opt/browserd/addon && zip -q -r -X /opt/browserd/agent.xpi . && chmod 0644 /opt/browserd/agent.xpi
+COPY addon /opt/foxtrotd/addon
+RUN cd /opt/foxtrotd/addon && zip -q -r -X /opt/foxtrotd/agent.xpi . && chmod 0644 /opt/foxtrotd/agent.xpi
 
-COPY native-host/browserd_host.py /opt/browserd/native-host/browserd_host.py
-COPY manager /opt/browserd/manager
-COPY docker/openbox-rc.xml /opt/browserd/openbox-rc.xml
-COPY docker/entrypoint.sh /opt/browserd/entrypoint.sh
-RUN chmod 0755 /opt/browserd/native-host/browserd_host.py /opt/browserd/entrypoint.sh
+COPY native-host/foxtrotd_host.py /opt/foxtrotd/native-host/foxtrotd_host.py
+COPY manager /opt/foxtrotd/manager
+COPY docker/openbox-rc.xml /opt/foxtrotd/openbox-rc.xml
+COPY docker/entrypoint.sh /opt/foxtrotd/entrypoint.sh
+RUN chmod 0755 /opt/foxtrotd/native-host/foxtrotd_host.py /opt/foxtrotd/entrypoint.sh
 
 VOLUME /data
 EXPOSE 8787
 
-ENTRYPOINT ["/usr/bin/tini", "--", "/opt/browserd/entrypoint.sh"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/opt/foxtrotd/entrypoint.sh"]

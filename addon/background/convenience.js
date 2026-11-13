@@ -13,7 +13,7 @@ const tabInfo = (t) => ({
 });
 
 const needTab = (m) => {
-  if (typeof m.tabId !== "number") throw new BD.Err("bad_request", "tabId required");
+  if (typeof m.tabId !== "number") throw new FT.Err("bad_request", "tabId required");
   return m.tabId;
 };
 
@@ -21,7 +21,7 @@ const waitMode = (m) => {
   const w = m.waitUntil === undefined ? "load" : m.waitUntil;
   if (w === "none") return null;
   if (w === "load" || w === "domcontentloaded" || w === "commit") return w;
-  throw new BD.Err("bad_request", "waitUntil must be load, domcontentloaded, commit or none");
+  throw new FT.Err("bad_request", "waitUntil must be load, domcontentloaded, commit or none");
 };
 
 // Collects top-frame navigation events from before the navigation is started.
@@ -55,12 +55,12 @@ const navWatch = () => {
           if (e.tabId !== tabId) continue;
           if (e.kind === "error") {
             if (/NS_BINDING_ABORTED/.test(e.error || "")) continue;
-            throw new BD.Err("navigation_failed", e.error || "navigation failed");
+            throw new FT.Err("navigation_failed", e.error || "navigation failed");
           }
           if (e.kind === until) return;
         }
         const left = deadline - Date.now();
-        if (left <= 0) throw new BD.Err("timeout", `navigation did not reach "${until}" in ${timeoutMs} ms`);
+        if (left <= 0) throw new FT.Err("timeout", `navigation did not reach "${until}" in ${timeoutMs} ms`);
         await new Promise((r) => {
           notify = r;
           setTimeout(r, Math.min(left, 250));
@@ -72,7 +72,7 @@ const navWatch = () => {
 
 const waitable = (url) => typeof url === "string" && !/^(about|moz-extension|chrome|resource|view-source|javascript|data):/i.test(url);
 
-BD.handlers.set("tab.open", async (m) => {
+FT.handlers.set("tab.open", async (m) => {
   const until = waitMode(m);
   const watch = until && waitable(m.url) ? navWatch() : null;
   try {
@@ -88,9 +88,9 @@ BD.handlers.set("tab.open", async (m) => {
   }
 });
 
-BD.handlers.set("tab.navigate", async (m) => {
+FT.handlers.set("tab.navigate", async (m) => {
   const tabId = needTab(m);
-  if (typeof m.url !== "string") throw new BD.Err("bad_request", "url required");
+  if (typeof m.url !== "string") throw new FT.Err("bad_request", "url required");
   const until = waitMode(m);
   const watch = until && waitable(m.url) ? navWatch() : null;
   try {
@@ -102,16 +102,16 @@ BD.handlers.set("tab.navigate", async (m) => {
   }
 });
 
-BD.handlers.set("tab.close", async (m) => {
+FT.handlers.set("tab.close", async (m) => {
   await browser.tabs.remove(needTab(m));
   return {};
 });
 
-BD.handlers.set("tab.list", async () => ({ tabs: (await browser.tabs.query({})).map(tabInfo) }));
+FT.handlers.set("tab.list", async () => ({ tabs: (await browser.tabs.query({})).map(tabInfo) }));
 
-BD.handlers.set("tab.get", async (m) => ({ tab: tabInfo(await browser.tabs.get(needTab(m))) }));
+FT.handlers.set("tab.get", async (m) => ({ tab: tabInfo(await browser.tabs.get(needTab(m))) }));
 
-BD.handlers.set("tab.screenshot", async (m) => {
+FT.handlers.set("tab.screenshot", async (m) => {
   const tabId = needTab(m);
   const format = m.format === "jpeg" ? "jpeg" : "png";
   const opts = { format };
@@ -120,7 +120,7 @@ BD.handlers.set("tab.screenshot", async (m) => {
   if (m.rect && typeof m.rect === "object") {
     opts.rect = m.rect;
   } else if (m.fullPage) {
-    const d = await BD.frames.call(tabId, 0, "metrics", {}, 5000);
+    const d = await FT.frames.call(tabId, 0, "metrics", {}, 5000);
     opts.rect = { x: 0, y: 0, width: d.scrollWidth, height: d.scrollHeight };
   }
   const url = await browser.tabs.captureTab(tabId, opts);
@@ -129,8 +129,8 @@ BD.handlers.set("tab.screenshot", async (m) => {
 
 // page.* commands run in the content script of the target frame.
 for (const name of ["query", "click", "type", "press", "scroll", "select", "upload", "wait_for", "text", "html", "rect", "metrics", "pointer_probe"]) {
-  BD.handlers.set(`page.${name}`, async (m) => {
-    const value = await BD.frames.call(needTab(m), m.frameId || 0, name, m, m.timeoutMs);
+  FT.handlers.set(`page.${name}`, async (m) => {
+    const value = await FT.frames.call(needTab(m), m.frameId || 0, name, m, m.timeoutMs);
     return value && typeof value === "object" && !Array.isArray(value) ? value : { result: value };
   });
 }
@@ -158,23 +158,23 @@ const removeCookie = (c) =>
     partitionKey: c.partitionKey,
   });
 
-BD.handlers.set("cookies.get", async (m) => ({ cookies: await browser.cookies.getAll(cookieFilter(m)) }));
+FT.handlers.set("cookies.get", async (m) => ({ cookies: await browser.cookies.getAll(cookieFilter(m)) }));
 
-BD.handlers.set("cookies.set", async (m) => {
+FT.handlers.set("cookies.set", async (m) => {
   const details = m.cookie && typeof m.cookie === "object" ? { ...m.cookie } : null;
-  if (!details || typeof details.url !== "string") throw new BD.Err("bad_request", "cookie.url required");
+  if (!details || typeof details.url !== "string") throw new FT.Err("bad_request", "cookie.url required");
   if (m.cookieStoreId && !details.storeId) details.storeId = m.cookieStoreId;
   return { cookie: await browser.cookies.set(details) };
 });
 
-BD.handlers.set("cookies.remove", async (m) => {
-  if (typeof m.name !== "string") throw new BD.Err("bad_request", "name required (use cookies.clear to remove many)");
+FT.handlers.set("cookies.remove", async (m) => {
+  if (typeof m.name !== "string") throw new FT.Err("bad_request", "name required (use cookies.clear to remove many)");
   const found = await browser.cookies.getAll(cookieFilter(m));
   for (const c of found) await removeCookie(c);
   return { removed: found.length };
 });
 
-BD.handlers.set("cookies.clear", async (m) => {
+FT.handlers.set("cookies.clear", async (m) => {
   const found = await browser.cookies.getAll(cookieFilter(m));
   for (const c of found) await removeCookie(c);
   return { removed: found.length };
@@ -182,9 +182,9 @@ BD.handlers.set("cookies.clear", async (m) => {
 
 // ---- contexts (Firefox containers) ------------------------------------------
 
-BD.handlers.set("context.list", async () => ({ contexts: await browser.contextualIdentities.query({}) }));
+FT.handlers.set("context.list", async () => ({ contexts: await browser.contextualIdentities.query({}) }));
 
-BD.handlers.set("context.create", async (m) => ({
+FT.handlers.set("context.create", async (m) => ({
   context: await browser.contextualIdentities.create({
     name: m.name || `ctx-${Date.now().toString(36)}`,
     color: m.color || "blue",
@@ -192,8 +192,8 @@ BD.handlers.set("context.create", async (m) => ({
   }),
 }));
 
-BD.handlers.set("context.remove", async (m) => {
-  if (typeof m.cookieStoreId !== "string") throw new BD.Err("bad_request", "cookieStoreId required");
+FT.handlers.set("context.remove", async (m) => {
+  if (typeof m.cookieStoreId !== "string") throw new FT.Err("bad_request", "cookieStoreId required");
   await browser.contextualIdentities.remove(m.cookieStoreId);
   return {};
 });
