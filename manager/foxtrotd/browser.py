@@ -28,10 +28,12 @@ MAX_TIMEOUT_MS = 10 * 60 * 1000
 INTERNAL_PREFIXES = ("agent", "session", "hello", "chunk")
 CREATE_KEYS = {"profile", "screen", "proxy", "prefs", "extensions", "modules",
                "resistFingerprinting", "dialogs", "downloads", "idleTimeoutS", "vnc"}
-# KasmVNC also opens a native RFB port. It sits this far above the web port, is
-# bound to loopback and is not published by docker-compose. It has no RFB-level
-# authentication (the web client cannot answer a VncAuth challenge); the web
-# port is the authenticated entry point.
+# KasmVNC also opens a native RFB port. It sits this far above the web port and
+# is not published by docker-compose. It has no RFB-level authentication (the
+# web client cannot answer a VncAuth challenge), so it must never be published:
+# the web port, with basic auth, is the only authenticated entry point.
+# (Do not add -localhost to bind it to loopback: together with -interface
+# KasmVNC then binds the web port twice and fails with "Address already in use".)
 RFB_PORT_OFFSET = 1000
 
 
@@ -372,9 +374,8 @@ class Browser:
                 raise RuntimeError("KasmVNC is not installed (no Xkasmvnc or Xvnc)")
             cmd = [xvnc, "-displayfd", str(w_fd), "-geometry", f"{width}x{height}", "-depth", "24",
                    # The web client authenticates with basic auth (.kasmpasswd) and cannot answer an
-                   # RFB password challenge, so RFB security is off; the RFB listener is loopback-only.
+                   # RFB password challenge, so RFB-level security is off. Never publish the RFB port.
                    "-SecurityTypes", "None",
-                   "-localhost",
                    "-rfbport", str(self.vnc_port + RFB_PORT_OFFSET),
                    "-websocketPort", str(self.vnc_port),
                    "-httpd", self.cfg.kasm_www,
