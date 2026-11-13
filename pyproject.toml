@@ -1,0 +1,16 @@
+[project]
+name = "browserd"
+version = "0.1.0"
+description = "Remote LibreWolf browsers driven through a WebExtension"
+requires-python = ">=3.11"
+dependencies = ["aiohttp>=3.8"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["manager"]
+
+[tool.pytest.ini_options]
+pythonpath = ["manager"]
+testpaths = ["tests"]

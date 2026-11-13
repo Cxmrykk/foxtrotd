@@ -1,0 +1,441 @@
+"""Section 9: the HTTP + WebSocket API."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import hmac
+import json
+import logging
+from pathlib import Path
+
+import aiohttp
+from aiohttp import web
+
+from . import PROTOCOL, __version__
+from .browser import Registry, Session
+from .errors import Problem
+from .store import Store, check_name
+
+log = logging.getLogger("browserd.api")
+
+PAGE_ACTIONS = {"query", "click", "type", "press", "scroll", "select", "upload", "wait_for", "text", "html", "eval"}
+ENVELOPE_KEYS = ("v", "type", "id")
+
+
+def _json(data, status=200):
+    return web.json_response(data, status=status)
+
+
+@web.middleware
+async def errors(request, handler):
+    try:
+        return await handler(request)
+    except Problem as e:
+        return _json({"error": e.code, "detail": e.detail}, e.status)
+    except web.HTTPException:
+        raise
+    except Exception:  # noqa: BLE001
+        log.exception("%s %s failed", request.method, request.path)
+        return _json({"error": "internal", "detail": "unexpected error"}, 500)
+
+
+async def _body(request) -> dict:
+    text = await request.text()
+    if not text.strip():
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise Problem("bad_request", "the body must be JSON") from None
+    if not isinstance(data, dict):
+        raise Problem("bad_request", "the body must be a JSON object")
+    return data
+
+
+def _token(request):
+    header = request.headers.get("Authorization", "")
+    if header.startswith("Bearer "):
+        return header[7:].strip()
+    return request.query.get("access_token")  # for WebSocket clients that cannot set headers
+
+
+class Api:
+    def __init__(self, cfg, store: Store, reg: Registry):
+        self.cfg = cfg
+        self.store = store
+        self.reg = reg
+
+    # ---- auth and lookup ------------------------------------------------------
+
+    def _app(self, request) -> dict:
+        token = _token(request)
+        app = self.store.by_token(token) if token else None
+        if not app:
+            raise Problem("unauthorized", "missing or invalid bearer token")
+        return app
+
+    def _admin(self, request):
+        token = _token(request)
+        if not token or not hmac.compare_digest(token.encode(), self.cfg.admin_token.encode()):
+            raise Problem("unauthorized", "missing or invalid admin token")
+
+    def _browser(self, request):
+        return self.reg.get(self._app(request), request.match_info["b"])
+
+    @staticmethod
+    def _tab(request) -> int:
+        try:
+            return int(request.match_info["t"])
+        except ValueError:
+            raise Problem("bad_request", "tab id must be an integer") from None
+
+    async def _run(self, request, kind: str, fields: dict) -> dict:
+        """REST mapping: build an envelope, run it, return the reply's fields."""
+        b = self._browser(request)
+        env = {**fields, "type": kind}
+        env.pop("id", None)
+        reply = await b.command(env, None, allow_blocking=False)
+        if reply.get("type") == "error":
+            raise Problem(reply.get("error") or "exception", reply.get("detail") or "")
+        return {k: v for k, v in reply.items() if k not in ENVELOPE_KEYS}
+
+    # ---- admin ----------------------------------------------------------------
+
+    async def admin_list(self, request):
+        self._admin(request)
+        return _json({"apps": [self.store.public(a) for a in self.store.apps.values()]})
+
+    async def admin_create(self, request):
+        self._admin(request)
+        body = await _body(request)
+        token = self.store.create_app(body.get("name"), body.get("quotas"))
+        return _json({"app": self.store.public(self.store.apps[body["name"]]), "token": token}, 201)
+
+    async def admin_delete(self, request):
+        self._admin(request)
+        name = request.match_info["app"]
+        if name not in self.store.apps:
+            raise Problem("not_found", "no such app")
+        await self.reg.destroy_app(name)
+        self.store.delete_app(name)
+        return _json({})
+
+    async def admin_rotate(self, request):
+        self._admin(request)
+        return _json({"token": self.store.rotate_token(request.match_info["app"])})
+
+    # ---- browsers -------------------------------------------------------------
+
+    async def browsers_list(self, request):
+        return _json({"browsers": [b.info() for b in self.reg.list(self._app(request))]})
+
+    async def browsers_create(self, request):
+        app = self._app(request)
+        b = await self.reg.create(app, await _body(request))
+        return _json({"browser": b.info()}, 201)
+
+    async def browser_get(self, request):
+        return _json({"browser": self._browser(request).info()})
+
+    async def browser_delete(self, request):
+        await self.reg.destroy(self._browser(request))
+        return _json({})
+
+    async def browser_restart(self, request):
+        b = self._browser(request)
+        await b.restart()
+        return _json({"browser": b.info()})
+
+    async def capabilities(self, request):
+        b = self._browser(request)
+        if not b.hello:
+            raise Problem("browser_not_ready", f"browser is {b.state}")
+        return _json(b.hello)
+
+    async def rpc(self, request):
+        b = self._browser(request)
+        return _json(await b.command(await _body(request), None, allow_blocking=False))
+
+    async def session(self, request):
+        b = self._browser(request)
+        since = request.query.get("since")
+        if since is not None and not since.isdigit():
+            raise Problem("bad_request", "since must be a sequence number")
+        ws = web.WebSocketResponse(heartbeat=30, max_msg_size=self.cfg.max_message * 2)
+        await ws.prepare(request)
+
+        s = Session()
+        closing = False
+
+        def close_now():
+            nonlocal closing
+            if not closing:
+                closing = True
+                asyncio.ensure_future(ws.close(code=1013, message=b"session closed by the manager"))
+
+        s.on_overflow = close_now
+        s.push({"v": PROTOCOL, "type": "session.open", "session": s.id, "browser": b.info()})
+        if since is not None:
+            for event in list(b.events):
+                if event["seq"] > int(since):
+                    s.push(event)
+        b.sessions.add(s)
+
+        async def writer():
+            with contextlib.suppress(ConnectionError, RuntimeError):
+                while True:
+                    msg = await s.queue.get()
+                    await ws.send_str(json.dumps(msg, separators=(",", ":")))
+
+        async def run(env):
+            s.push(await b.command(env, s.id))
+
+        wtask = asyncio.create_task(writer())
+        tasks = set()
+        try:
+            async for m in ws:
+                if m.type != aiohttp.WSMsgType.TEXT:
+                    continue
+                try:
+                    env = json.loads(m.data)
+                except ValueError:
+                    s.push({"v": PROTOCOL, "type": "error", "error": "bad_request", "detail": "not JSON"})
+                    continue
+                # One task per envelope, so replies to blocking events can
+                # overtake commands that are still running.
+                task = asyncio.create_task(run(env))
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+        finally:
+            b.sessions.discard(s)
+            for task in list(tasks):
+                task.cancel()
+            wtask.cancel()
+            await b.close_session(s.id)
+        return ws
+
+    # ---- tabs -----------------------------------------------------------------
+
+    async def tabs_list(self, request):
+        return _json(await self._run(request, "tab.list", {}))
+
+    async def tabs_open(self, request):
+        return _json(await self._run(request, "tab.open", await _body(request)), 201)
+
+    async def tab_get(self, request):
+        return _json(await self._run(request, "tab.get", {"tabId": self._tab(request)}))
+
+    async def tab_close(self, request):
+        return _json(await self._run(request, "tab.close", {"tabId": self._tab(request)}))
+
+    async def tab_screenshot(self, request):
+        q = request.query
+        fields = {
+            "tabId": self._tab(request),
+            "format": q.get("format", "png"),
+            "fullPage": q.get("fullPage", "") in ("1", "true"),
+        }
+        reply = await self._run(request, "tab.screenshot", fields)
+        return web.Response(body=base64.b64decode(reply["dataB64"]), content_type=reply["mime"])
+
+    async def tab_action(self, request):
+        action = request.match_info["action"]
+        fields = {**(await _body(request)), "tabId": self._tab(request)}
+        if action == "navigate":
+            kind = "tab.navigate"
+        elif action == "exec":
+            kind = "tab.exec"
+        elif action in PAGE_ACTIONS:
+            kind = f"page.{action}"
+        else:
+            raise Problem("not_found", f"unknown tab action: {action}")
+        return _json(await self._run(request, kind, fields))
+
+    # ---- cookies, contexts, scripts, modules, input -----------------------------
+
+    async def cookies_get(self, request):
+        fields = {k: request.query[k] for k in ("url", "name", "domain", "cookieStoreId") if k in request.query}
+        return _json(await self._run(request, "cookies.get", fields))
+
+    async def cookies_set(self, request):
+        body = await _body(request)
+        fields = body if "cookie" in body else {"cookie": body}
+        return _json(await self._run(request, "cookies.set", fields))
+
+    async def cookies_remove(self, request):
+        fields = {k: request.query[k] for k in ("url", "name", "domain", "cookieStoreId") if k in request.query}
+        fields.update(await _body(request))
+        kind = "cookies.remove" if "name" in fields else "cookies.clear"
+        return _json(await self._run(request, kind, fields))
+
+    async def contexts_list(self, request):
+        return _json(await self._run(request, "context.list", {}))
+
+    async def contexts_create(self, request):
+        return _json(await self._run(request, "context.create", await _body(request)), 201)
+
+    async def context_remove(self, request):
+        return _json(await self._run(request, "context.remove", {"cookieStoreId": request.match_info["c"]}))
+
+    async def scripts_list(self, request):
+        return _json(await self._run(request, "script.list", {}))
+
+    async def scripts_register(self, request):
+        return _json(await self._run(request, "script.register", await _body(request)), 201)
+
+    async def script_unregister(self, request):
+        return _json(await self._run(request, "script.unregister", {"script": request.match_info["s"]}))
+
+    async def modules_list(self, request):
+        return _json(await self._run(request, "module.list", {}))
+
+    async def modules_load(self, request):
+        return _json(await self._run(request, "module.load", await _body(request)), 201)
+
+    async def module_unload(self, request):
+        return _json(await self._run(request, "module.unload", {"name": request.match_info["name"]}))
+
+    async def module_call(self, request):
+        fields = {**(await _body(request)), "name": request.match_info["name"]}
+        return _json(await self._run(request, "module.call", fields))
+
+    async def input_action(self, request):
+        return _json(await self._run(request, f"input.{request.match_info['action']}", await _body(request)))
+
+    # ---- downloads ------------------------------------------------------------
+
+    async def downloads_list(self, request):
+        b = self._browser(request)
+        files = []
+        if b.downloads.is_dir():
+            for p in sorted(b.downloads.iterdir()):
+                if p.is_file() and not p.is_symlink():
+                    files.append({"name": p.name, "size": p.stat().st_size})
+        return _json({"downloads": files})
+
+    async def download_get(self, request):
+        b = self._browser(request)
+        name = request.match_info["name"]
+        path = b.downloads / name
+        if name != Path(name).name or name in ("", ".", "..") or path.is_symlink() or not path.is_file():
+            raise Problem("not_found", "no such download")
+        return web.FileResponse(path)
+
+    # ---- profiles -------------------------------------------------------------
+
+    async def profiles_list(self, request):
+        app = self._app(request)
+        return _json({"profiles": [{"name": n, "inUse": self.reg.profile_in_use(app["name"], n)}
+                                   for n in self.store.profiles(app["name"])]})
+
+    async def profiles_create(self, request):
+        app = self._app(request)
+        name = check_name((await _body(request)).get("name"), "profile name")
+        self.store.ensure_profile(app, name)
+        return _json({"profile": {"name": name, "inUse": False}}, 201)
+
+    async def profile_delete(self, request):
+        app = self._app(request)
+        name = request.match_info["name"]
+        if self.reg.profile_in_use(app["name"], name):
+            raise Problem("conflict", "a browser is using this profile")
+        self.store.delete_profile(app["name"], name)
+        return _json({})
+
+    # ---- blobs ----------------------------------------------------------------
+
+    async def blobs_list(self, request):
+        return _json({"blobs": self.store.blob_list(self._app(request)["name"])})
+
+    async def blobs_create(self, request):
+        app = self._app(request)
+        data = await request.read()
+        if len(data) > self.cfg.max_message:
+            raise Problem("too_large", "blobs are capped at 64 MB")
+        return _json({"blob": self.store.blob_put(app, data, request.content_type)}, 201)
+
+    async def blob_get(self, request):
+        app = self._app(request)
+        blob_id = request.match_info["id"]
+        meta = self.store.blob_meta(app["name"], blob_id)
+        return web.Response(body=self.store.blob_read(app["name"], blob_id), content_type=meta["mime"])
+
+    async def blob_delete(self, request):
+        self.store.blob_delete(self._app(request)["name"], request.match_info["id"])
+        return _json({})
+
+
+def build_app(cfg) -> web.Application:
+    store = Store(cfg)
+    reg = Registry(cfg, store)
+    api = Api(cfg, store, reg)
+    app = web.Application(middlewares=[errors], client_max_size=cfg.max_message * 2)
+
+    async def on_startup(_app):
+        reg.start()
+
+    async def on_cleanup(_app):
+        await reg.shutdown()
+
+    async def healthz(_request):
+        return _json({"ok": True, "version": __version__, "protocol": PROTOCOL})
+
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+
+    r = app.router
+    r.add_get("/healthz", healthz)
+
+    r.add_get("/v1/admin/apps", api.admin_list)
+    r.add_post("/v1/admin/apps", api.admin_create)
+    r.add_delete("/v1/admin/apps/{app}", api.admin_delete)
+    r.add_post("/v1/admin/apps/{app}/token", api.admin_rotate)
+
+    r.add_get("/v1/browsers", api.browsers_list)
+    r.add_post("/v1/browsers", api.browsers_create)
+    r.add_get("/v1/browsers/{b}", api.browser_get)
+    r.add_delete("/v1/browsers/{b}", api.browser_delete)
+    r.add_post("/v1/browsers/{b}/restart", api.browser_restart)
+    r.add_get("/v1/browsers/{b}/session", api.session)
+    r.add_post("/v1/browsers/{b}/rpc", api.rpc)
+    r.add_get("/v1/browsers/{b}/capabilities", api.capabilities)
+
+    r.add_get("/v1/browsers/{b}/tabs", api.tabs_list)
+    r.add_post("/v1/browsers/{b}/tabs", api.tabs_open)
+    r.add_get("/v1/browsers/{b}/tabs/{t}", api.tab_get)
+    r.add_delete("/v1/browsers/{b}/tabs/{t}", api.tab_close)
+    r.add_get("/v1/browsers/{b}/tabs/{t}/screenshot", api.tab_screenshot)
+    r.add_post("/v1/browsers/{b}/tabs/{t}/{action}", api.tab_action)
+
+    r.add_get("/v1/browsers/{b}/cookies", api.cookies_get)
+    r.add_post("/v1/browsers/{b}/cookies", api.cookies_set)
+    r.add_delete("/v1/browsers/{b}/cookies", api.cookies_remove)
+
+    r.add_get("/v1/browsers/{b}/contexts", api.contexts_list)
+    r.add_post("/v1/browsers/{b}/contexts", api.contexts_create)
+    r.add_delete("/v1/browsers/{b}/contexts/{c}", api.context_remove)
+
+    r.add_get("/v1/browsers/{b}/scripts", api.scripts_list)
+    r.add_post("/v1/browsers/{b}/scripts", api.scripts_register)
+    r.add_delete("/v1/browsers/{b}/scripts/{s}", api.script_unregister)
+
+    r.add_get("/v1/browsers/{b}/modules", api.modules_list)
+    r.add_post("/v1/browsers/{b}/modules", api.modules_load)
+    r.add_delete("/v1/browsers/{b}/modules/{name}", api.module_unload)
+    r.add_post("/v1/browsers/{b}/modules/{name}/call", api.module_call)
+
+    r.add_post("/v1/browsers/{b}/input/{action}", api.input_action)
+
+    r.add_get("/v1/browsers/{b}/downloads", api.downloads_list)
+    r.add_get("/v1/browsers/{b}/downloads/{name}", api.download_get)
+
+    r.add_get("/v1/profiles", api.profiles_list)
+    r.add_post("/v1/profiles", api.profiles_create)
+    r.add_delete("/v1/profiles/{name}", api.profile_delete)
+
+    r.add_get("/v1/blobs", api.blobs_list)
+    r.add_post("/v1/blobs", api.blobs_create)
+    r.add_get("/v1/blobs/{id}", api.blob_get)
+    r.add_delete("/v1/blobs/{id}", api.blob_delete)
+    return app

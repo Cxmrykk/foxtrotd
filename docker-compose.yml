@@ -1,0 +1,19 @@
+services:
+  browserd:
+    build: .
+    image: browserd:latest
+    ports:
+      - "8787:8787"
+      # - "5900-5963:5900-5963"   # only if browsers are created with "vnc"
+    environment:
+      BROWSERD_ADMIN_TOKEN: "${BROWSERD_ADMIN_TOKEN:?set an admin token}"
+      ISOLATION: "shared"          # or "uid"
+      # If content processes fail to start in your container runtime:
+      # BROWSERD_BROWSER_ENV: "MOZ_DISABLE_CONTENT_SANDBOX=1"
+    volumes:
+      - browserd-data:/data
+    shm_size: "2gb"
+    restart: unless-stopped
+
+volumes:
+  browserd-data:
