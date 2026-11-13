@@ -13,35 +13,19 @@ Each running browser instance is composed of four cooperating layers:
 3. **Native Messaging Host (`native-host/foxtrotd_host.py`)**: A lightweight Python stdio-to-Unix-socket bridge spawned by LibreWolf when the WebExtension calls `browser.runtime.connectNative("foxtrotd_host")`.
 4. **WebExtension Agent (`addon/`)**: A persistent Manifest V2 extension (`background.html` + `content/content.js`) that reflects `browser.*` APIs, executes commands across the background page and frame content scripts, and streams browser events back to the manager.
 
-```
-HTTP / WebSocket Clients
-        │
-        ▼
-┌─────────────────────────────────────────┐
-│ Manager (Python / aiohttp)              │
-│  - Auth, tenants, quotas, blobs         │
-│  - Browser process group supervision    │
-│  - Per-tab page.* lock & event buffer   │
-│  - Trusted X11 input (xdotool)          │
-└───────────┬──────────────────┬──────────┘
-            │ Unix socket      │ DISPLAY / XAUTHORITY
-            │ (NDJSON)         ▼
-            │            ┌───────────┐
-            │            │ Xvfb/Xvnc │
-            │            │ + openbox │
-            │            └─────┬─────┘
-┌───────────▼──────────────┐   │
-│ Native Messaging Host    │   │
-│ (4-byte len + JSON stdio)│   │
-└───────────┬──────────────┘   │
-            │                  │
-┌───────────▼──────────────────▼──────────┐
-│ LibreWolf + Agent WebExtension          │
-│  - Background scripts (core, frames,    │
-│    ext, exec, modules, convenience)     │
-│  - Content scripts (every frame,        │
-│    document_start)                      │
-└─────────────────────────────────────────┘
+```mermaid
+flowchart TD
+    Clients["HTTP / WebSocket Clients"]
+    Manager["<b>Manager (Python / aiohttp)</b><br/>- Auth, tenants, quotas, blobs<br/>- Browser process group supervision<br/>- Per-tab page.* lock & event buffer<br/>- Trusted X11 input (xdotool)"]
+    NativeHost["<b>Native Messaging Host</b><br/>(4-byte len + JSON stdio)"]
+    Display["<b>Xvfb / Xvnc</b><br/>+ openbox"]
+    Browser["<b>LibreWolf + Agent WebExtension</b><br/>- Background scripts (core, frames,<br/>ext, exec, modules, convenience)<br/>- Content scripts (every frame,<br/>document_start)"]
+
+    Clients --> Manager
+    Manager -->|"Unix socket<br/>(NDJSON)"| NativeHost
+    Manager -->|"DISPLAY / XAUTHORITY"| Display
+    NativeHost --> Browser
+    Display --> Browser
 ```
 
 ### Design Principles
