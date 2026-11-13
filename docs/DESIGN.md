@@ -139,8 +139,8 @@ Every app also has a `vncPassword` (12 characters from `secrets.token_urlsafe(9)
 
 A browser created with `vnc` runs `Xkasmvnc`/`Xvnc` (KasmVNC) instead of `Xvfb`. KasmVNC serves its web client and the WebSocket endpoint on one port, so a viewer is just a URL.
 
-- **Ports**: The viewer's `-websocketPort` comes from the pool `FOXTROTD_VNC_PORT_BASE`..`+FOXTROTD_VNC_PORT_COUNT` (default `5900`..`5963`). The native RFB port (`-rfbport`) is the viewer port + 1000. It is not published by `docker-compose.yml` and is never advertised.
-- **Authentication**: Basic auth with the user `FOXTROTD_VNC_USER` (default `foxtrot`). `Browser._write_kasmpasswd()` runs `kasmvncpasswd` for the browser's `$HOME` on every start and the X server reads that file through `-KasmPasswordFile`. Viewers cannot run without a password.
+- **Ports**: The viewer's `-websocketPort` comes from the pool `FOXTROTD_VNC_PORT_BASE`..`+FOXTROTD_VNC_PORT_COUNT` (default `5900`..`5963`). The native RFB port (`-rfbport`) is the viewer port + 1000. It is bound to loopback (`-localhost`), is not published by `docker-compose.yml` and is never advertised.
+- **Authentication**: The web port requires basic auth with the user `FOXTROTD_VNC_USER` (default `foxtrot`). `Browser._write_kasmpasswd()` runs `kasmvncpasswd` for the browser's `$HOME` on every start and the X server reads that file through `-KasmPasswordFile`. Viewers cannot run without a password. KasmVNC's web client cannot answer an RFB-level password challenge (with the default `VncAuth` it fails with "No password configured for VNC Auth"), so the X server runs with `-SecurityTypes None`: basic auth on the web port is the only gate.
 - **Password selection**: A browser uses its own password if one was passed in `vnc: {"password": ...}`, otherwise the application's `vncPassword` (`Browser.vnc_secret`). The application's password is therefore shared by all of its browsers by default. A rotated password (`POST /v1/admin/apps/{app}/vnc-password`) applies when a browser next starts, because the file is regenerated during provisioning.
 - **Transport**: Plain HTTP by default. `FOXTROTD_VNC_TLS` adds `-sslOnly -cert -key` (the files must be readable by the browser's user). A TLS-terminating reverse proxy is the alternative.
 - **Discovery**: The `/admin` page (section 9) lists every viewer with a link that carries the login.
@@ -233,11 +233,11 @@ Synthetic DOM events (`page.click`, `page.type`) set `event.isTrusted === false`
 - **Authentication**: Admin routes (`/v1/admin/*`) validate against `FOXTROTD_ADMIN_TOKEN` via `hmac.compare_digest`. Tenant routes validate app bearer tokens against SHA-256 hashes in `apps.json`. The `/admin` page accepts either token, as a Basic-auth password or a Bearer token, and shows only what that token may see.
 - **Tenant scoping**: Browsers, profiles, and blobs are strictly scoped to the authenticated app; cross-app lookups return `404 not_found`. An app token on `/admin` lists only that app's browsers.
 - **VNC passwords**:
-  - Viewers always require basic auth. Passwords are 6-64 printable ASCII characters without spaces, validated by `check_vnc_password`.
+  - Viewers always require basic auth on their web port. Passwords are 6-64 printable ASCII characters without spaces, validated by `check_vnc_password`.
   - Application VNC passwords are stored in plaintext in `apps.json` (`0600`) because the manager must hand them to `kasmvncpasswd` on every start and show them on `/admin`. Treat the data volume accordingly.
   - The links on `/admin` embed the login. The page is sent with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`, and its links use `rel="noopener noreferrer"`.
   - Basic auth over plain HTTP is not confidential on the wire. Use `FOXTROTD_VNC_TLS` or a TLS-terminating proxy when the network is not trusted.
-  - The internal RFB port (viewer port + 1000) also requires the KasmVNC credentials, and it is not published.
+  - The internal RFB port (viewer port + 1000) has no RFB-level authentication (`-SecurityTypes None`). It is bound to loopback (`-localhost`) and is not published. In `ISOLATION=shared` all browsers already share one uid, so this adds no boundary. In `ISOLATION=uid`, processes of other browsers in the same container can reach loopback ports; moving the RFB listener to a permissioned Unix socket would close that gap.
 - **Path traversal & input validation**:
   - App and profile names must match `^[a-z0-9][a-z0-9_-]{0,62}$`.
   - Blob IDs must match `^[0-9a-f]{32}$`.
