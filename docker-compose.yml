@@ -6,7 +6,9 @@ services:
       - .env
     ports:
       - "${FOXTROTD_PORT:-8787}:${FOXTROTD_PORT:-8787}"
-      # - "5900-5963:5900-5963"   # only if browsers are created with "vnc"
+      # KasmVNC web viewers (browsers created with "vnc"). Publish only this pool;
+      # the internal RFB ports (pool + 1000) must stay unpublished.
+      # - "5900-5963:5900-5963"
     volumes:
       - foxtrotd-data:/data
     shm_size: "2gb"

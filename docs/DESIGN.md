@@ -8,22 +8,24 @@ Foxtrot (`foxtrotd`) is a multi-tenant manager for remote, headful LibreWolf bro
 
 Each running browser instance is composed of four cooperating layers:
 
-1. **Manager (`manager/foxtrotd/`)**: A Python `aiohttp` daemon that manages tenant apps, quotas, persistent profiles, binary blobs, browser process supervision, X11 trusted input, and client HTTP/WebSocket sessions.
-2. **Display & Window Environment**: An isolated X server (`Xvfb` or `Xvnc`) paired with `openbox` (configured via `docker/openbox-rc.xml` to maximize normal windows without decorations) and a `dbus-run-session` wrapping `librewolf`.
+1. **Manager (`manager/foxtrotd/`)**: A Python `aiohttp` daemon that manages tenant apps, quotas, persistent profiles, binary blobs, browser process supervision, X11 trusted input, and client HTTP/WebSocket sessions. It also serves the `/admin` page that links to each browser's VNC viewer.
+2. **Display & Window Environment**: An isolated X server (`Xvfb`, or KasmVNC's `Xkasmvnc`/`Xvnc` when a viewer is requested) paired with `openbox` (configured via `docker/openbox-rc.xml` to maximize normal windows without decorations) and a `dbus-run-session` wrapping `librewolf`.
 3. **Native Messaging Host (`native-host/foxtrotd_host.py`)**: A lightweight Python stdio-to-Unix-socket bridge spawned by LibreWolf when the WebExtension calls `browser.runtime.connectNative("foxtrotd_host")`.
 4. **WebExtension Agent (`addon/`)**: A persistent Manifest V2 extension (`background.html` + `content/content.js`) that reflects `browser.*` APIs, executes commands across the background page and frame content scripts, and streams browser events back to the manager.
 
 ```mermaid
 flowchart TD
     Clients["HTTP / WebSocket Clients"]
-    Manager["<b>Manager (Python / aiohttp)</b><br/>- Auth, tenants, quotas, blobs<br/>- Browser process group supervision<br/>- Per-tab page.* lock & event buffer<br/>- Trusted X11 input (xdotool)"]
+    Viewers["Web browsers (VNC viewers)"]
+    Manager["<b>Manager (Python / aiohttp)</b><br/>- Auth, tenants, quotas, blobs<br/>- Browser process group supervision<br/>- Per-tab page.* lock & event buffer<br/>- Trusted X11 input (xdotool)<br/>- /admin page"]
     NativeHost["<b>Native Messaging Host</b><br/>(4-byte len + JSON stdio)"]
-    Display["<b>Xvfb / Xvnc</b><br/>+ openbox"]
+    Display["<b>Xvfb / Xkasmvnc</b><br/>+ openbox"]
     Browser["<b>LibreWolf + Agent WebExtension</b><br/>- Background scripts (core, frames,<br/>ext, exec, modules, convenience)<br/>- Content scripts (every frame,<br/>document_start)"]
 
     Clients --> Manager
     Manager -->|"Unix socket<br/>(NDJSON)"| NativeHost
     Manager -->|"DISPLAY / XAUTHORITY"| Display
+    Viewers -->|"KasmVNC web client<br/>(basic auth)"| Display
     NativeHost --> Browser
     Display --> Browser
 ```
@@ -38,23 +40,22 @@ flowchart TD
 
 ## 2. Provisioning & Disk Layout
 
-Everything required on disk before launching a browser is prepared by `manager/foxtrotd/provision.py` and `Store` (`manager/foxtrotd/store.py`).
+Everything required on disk before launching a browser is prepared by `manager/foxtrotd/provision.py`, `Store` (`manager/foxtrotd/store.py`) and `Browser._provision` (`manager/foxtrotd/browser.py`).
 
 ### Directory Layout
 
 - **Data directory (`FOXTROTD_DATA`, default `/data`)**:
-  - `apps.json`: Atomic JSON store (`0600`) of tenant apps, SHA-256 token hashes, and quotas.
+  - `apps.json`: Atomic JSON store (`0600`) of tenant apps, SHA-256 token hashes, VNC passwords (plaintext, see section 8) and quotas.
   - `apps/<app>/profiles/<profile>/`: Persistent browser profiles (`0700`).
   - `apps/<app>/blobs/<id>` & `<id>.json`: Binary blob payloads and metadata (`id`, `size`, `mime`, `created`).
   - `apps/<app>/browsers/<bid>/`: Per-browser working tree (`0700`), containing:
-    - `home/`: Browser `$HOME`, `.librewolf/`, `.mozilla/`, and `Downloads/`.
+    - `home/`: Browser `$HOME`, `.librewolf/`, `.mozilla/`, and `Downloads/`. With a VNC viewer it also holds `.kasmpasswd` (`0600`, the viewer's basic-auth file, rewritten on every start) and an empty `.vnc/`.
     - `profile/`: Ephemeral profile directory when no persistent `profile` is specified.
     - `ext/`: Sideloaded client XPI files (`0.xpi`, `1.xpi`, ...).
-    - `browser.log`: Combined stdout/stderr of Xvfb/Xvnc, openbox, and LibreWolf.
+    - `browser.log`: Combined stdout/stderr of Xvfb/Xkasmvnc, openbox, and LibreWolf.
 - **Runtime directory (`FOXTROTD_RUN`, default `/run/foxtrotd`)**:
   - `<bid>/agent.sock`: Native messaging Unix stream socket (`0600`).
   - `<bid>/Xauthority`: Single wildcard `MIT-MAGIC-COOKIE-1` (`0xFFFF`) cookie (`0600`).
-  - `<bid>/vncpasswd`: Obfuscated VNC password file (`0600`) when VNC is enabled.
   - `<bid>/`: Also passed as `XDG_RUNTIME_DIR` to LibreWolf.
 
 ### Preferences Layering
@@ -82,7 +83,7 @@ Because LibreWolf enforces its own defaults via AutoConfig, `provision.write_pre
 - **Isolation modes (`ISOLATION`)**:
   - `shared` (default): `docker/entrypoint.sh` drops root privileges via `setpriv` and runs the manager and all browsers as the `foxtrotd` user.
   - `uid`: Requires starting as `root`. The entrypoint populates `/etc/passwd` and `/etc/group` entries (`ft<uid>`) for the UID pool (`FOXTROTD_UID_BASE`..`+FOXTROTD_UID_COUNT`, default `20000`..`20063`). Each browser allocates a free UID, `chown_tree` transfers ownership of `b.dir`, `b.profile`, and `b.run`, and child processes spawn under that UID/GID.
-- **Process group supervision**: The X server (`Xvfb` or `Xvnc`) is launched with `-displayfd` and `process_group=0`, making its PID the process group leader (`pgid`). `openbox` and `dbus-run-session -- librewolf --no-remote --new-instance -profile <profile>` join the same `pgid`. Stopping a browser signals the entire process group (`SIGTERM` with 5s grace, then `SIGKILL` with 2s grace).
+- **Process group supervision**: The X server (`Xvfb`, or `Xkasmvnc`/`Xvnc` with a viewer) is launched with `-displayfd` and `process_group=0`, making its PID the process group leader (`pgid`). `openbox` and `dbus-run-session -- librewolf --no-remote --new-instance -profile <profile>` join the same `pgid`. Stopping a browser signals the entire process group (`SIGTERM` with 5s grace, then `SIGKILL` with 2s grace).
 
 ---
 
@@ -131,6 +132,18 @@ All manager/client/agent messages use protocol version `v: 2`.
 - `maxBrowsers`: `4`
 - `maxProfiles`: `32`
 - `maxBlobBytes`: `1 GiB` (`1 << 30`)
+
+Every app also has a `vncPassword` (12 characters from `secrets.token_urlsafe(9)`), created with the app. Apps loaded from an `apps.json` written before VNC passwords existed are given one on startup.
+
+### VNC Viewers (KasmVNC)
+
+A browser created with `vnc` runs `Xkasmvnc`/`Xvnc` (KasmVNC) instead of `Xvfb`. KasmVNC serves its web client and the WebSocket endpoint on one port, so a viewer is just a URL.
+
+- **Ports**: The viewer's `-websocketPort` comes from the pool `FOXTROTD_VNC_PORT_BASE`..`+FOXTROTD_VNC_PORT_COUNT` (default `5900`..`5963`). The native RFB port (`-rfbport`) is the viewer port + 1000. It is not published by `docker-compose.yml` and is never advertised.
+- **Authentication**: Basic auth with the user `FOXTROTD_VNC_USER` (default `foxtrot`). `Browser._write_kasmpasswd()` runs `kasmvncpasswd` for the browser's `$HOME` on every start and the X server reads that file through `-KasmPasswordFile`. Viewers cannot run without a password.
+- **Password selection**: A browser uses its own password if one was passed in `vnc: {"password": ...}`, otherwise the application's `vncPassword` (`Browser.vnc_secret`). The application's password is therefore shared by all of its browsers by default. A rotated password (`POST /v1/admin/apps/{app}/vnc-password`) applies when a browser next starts, because the file is regenerated during provisioning.
+- **Transport**: Plain HTTP by default. `FOXTROTD_VNC_TLS` adds `-sslOnly -cert -key` (the files must be readable by the browser's user). A TLS-terminating reverse proxy is the alternative.
+- **Discovery**: The `/admin` page (section 9) lists every viewer with a link that carries the login.
 
 ### Browser State Machine
 
@@ -217,8 +230,14 @@ Synthetic DOM events (`page.click`, `page.type`) set `event.isTrusted === false`
 
 ## 8. Security & Isolation Model
 
-- **Authentication**: Admin routes (`/v1/admin/*`) validate against `FOXTROTD_ADMIN_TOKEN` via `hmac.compare_digest`. Tenant routes validate app bearer tokens against SHA-256 hashes in `apps.json`.
-- **Tenant scoping**: Browsers, profiles, and blobs are strictly scoped to the authenticated app; cross-app lookups return `404 not_found`.
+- **Authentication**: Admin routes (`/v1/admin/*`) validate against `FOXTROTD_ADMIN_TOKEN` via `hmac.compare_digest`. Tenant routes validate app bearer tokens against SHA-256 hashes in `apps.json`. The `/admin` page accepts either token, as a Basic-auth password or a Bearer token, and shows only what that token may see.
+- **Tenant scoping**: Browsers, profiles, and blobs are strictly scoped to the authenticated app; cross-app lookups return `404 not_found`. An app token on `/admin` lists only that app's browsers.
+- **VNC passwords**:
+  - Viewers always require basic auth. Passwords are 6-64 printable ASCII characters without spaces, validated by `check_vnc_password`.
+  - Application VNC passwords are stored in plaintext in `apps.json` (`0600`) because the manager must hand them to `kasmvncpasswd` on every start and show them on `/admin`. Treat the data volume accordingly.
+  - The links on `/admin` embed the login. The page is sent with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`, and its links use `rel="noopener noreferrer"`.
+  - Basic auth over plain HTTP is not confidential on the wire. Use `FOXTROTD_VNC_TLS` or a TLS-terminating proxy when the network is not trusted.
+  - The internal RFB port (viewer port + 1000) also requires the KasmVNC credentials, and it is not published.
 - **Path traversal & input validation**:
   - App and profile names must match `^[a-z0-9][a-z0-9_-]{0,62}$`.
   - Blob IDs must match `^[0-9a-f]{32}$`.
@@ -227,7 +246,7 @@ Synthetic DOM events (`page.click`, `page.type`) set `event.isTrusted === false`
 - **Privilege boundaries**:
   - Reserved envelope prefixes (`agent.*`, `session.*`, `hello.*`, `chunk.*`) are rejected with `403 forbidden` from client RPC/WebSocket paths.
   - Debugging and security prefs (`devtools.debugger.*`, `remote.*`, `marionette.*`, `devtools.chrome.enabled`, `xpinstall.signatures.required`, `extensions.autoDisableScopes`) cannot be modified by clients.
-  - Unix socket (`0600`), `Xauthority` (`0600`), `vncpasswd` (`0600`), and per-browser directories (`0700`) prevent cross-UID eavesdropping in `ISOLATION=uid` mode.
+  - Unix socket (`0600`), `Xauthority` (`0600`), `.kasmpasswd` (`0600`), and per-browser directories (`0700`) prevent cross-UID eavesdropping in `ISOLATION=uid` mode.
 - **Proxy auth & unattended policies (`agent.configure`)**:
   - `proxyAuth` installs a blocking `webRequest.onAuthRequired` listener for `isProxy` challenges and tracks `requestId` in a 60s `seen` set, cancelling repeated attempts so invalid proxy credentials fail instead of hanging on a native auth prompt.
   - `dialogs: "accept"|"dismiss"` injects a page-world `document_start` script stubbing `alert`/`confirm`/`prompt`.
@@ -242,6 +261,10 @@ The manager exposes all functionality over port `8787` (configurable via `FOXTRO
 1. **WebSocket Session (`GET /v1/browsers/{b}/session`)**: Supports concurrent in-flight envelopes (each envelope runs in its own `asyncio.Task` so `ext.event.reply` and `script.call.reply` can overtake blocking commands), server-pushed events, and `?since=<seq>` reconnect replay.
 2. **Synchronous RPC (`POST /v1/browsers/{b}/rpc`)**: Executes a single non-blocking envelope and returns the full reply envelope.
 3. **REST Convenience Routes (`/v1/browsers/{b}/...`)**: Maps standard REST verbs/paths onto envelopes (`allow_blocking=false`) and unwraps protocol metadata (`v`, `type`, `id`), returning binary image bytes directly on `GET /tabs/{t}/screenshot`.
+
+The same port serves a human-facing page:
+
+- **`GET /admin`** (and `GET /`, which redirects to it) answers `401` with a Basic-auth challenge until a token is supplied as the password. It then renders plain server-side HTML, with no JavaScript: one section per visible app (all apps for the admin token, one for an app token) with the app's VNC login and a table of its browsers (state, profile, screen, viewer link). The viewer host is `FOXTROTD_VNC_HOST` or the host of the request.
 
 Protocol errors (`Problem` in `manager/foxtrotd/errors.py`) map uniformly to HTTP status codes for REST/RPC calls and to `{ "type": "error", "error": "...", "detail": "..." }` envelopes over WebSocket.
 

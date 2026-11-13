@@ -10,8 +10,8 @@ This document describes how to connect to and drive a running `foxtrotd` (Foxtro
 
 Two bearer token tiers are used:
 
-- **Admin token** (`FOXTROTD_ADMIN_TOKEN`): Required for `/v1/admin/*` endpoints.
-- **App token** (issued when creating an app or rotating its token): Required for `/v1/browsers*`, `/v1/profiles*`, and `/v1/blobs*`.
+- **Admin token** (`FOXTROTD_ADMIN_TOKEN`): Required for `/v1/admin/*` endpoints. Also accepted (as the password) by the `/admin` page.
+- **App token** (issued when creating an app or rotating its token): Required for `/v1/browsers*`, `/v1/profiles*`, and `/v1/blobs*`. Also accepted (as the password) by the `/admin` page.
 
 Pass the token in the `Authorization` header:
 
@@ -20,6 +20,8 @@ Authorization: Bearer <token>
 ```
 
 For clients that cannot set headers (such as browser WebSocket clients), `?access_token=<token>` may be passed as a query parameter.
+
+The `/admin` page additionally accepts HTTP Basic authentication so that a browser can prompt for it: the token is the **password** and the user name is ignored.
 
 `GET /healthz` requires no authentication and returns:
 
@@ -65,13 +67,13 @@ List all apps.
 ```
 
 ### `POST /v1/admin/apps`
-Create a tenant app. The bearer token is returned **once**.
+Create a tenant app. The bearer token is returned **once**. Every app also gets a generated VNC password (see below); it is returned here and can be read again on the `/admin` page.
 - `name` (required): matches `^[a-z0-9][a-z0-9_-]{0,62}$`
 - `quotas` (optional): `{ "maxBrowsers"?: int, "maxProfiles"?: int, "maxBlobBytes"?: int }`
 
 Response (`201`):
 ```json
-{ "app": { "name": "demo", "quotas": { ... }, "created": 1710000000.0 }, "token": "<app-token>" }
+{ "app": { "name": "demo", "quotas": { ... }, "created": 1710000000.0 }, "token": "<app-token>", "vncPassword": "<12 chars>" }
 ```
 
 ### `POST /v1/admin/apps/{app}/token`
@@ -80,8 +82,24 @@ Rotate an app's token (immediately invalidating the previous token).
 { "token": "<new-app-token>" }
 ```
 
+### `POST /v1/admin/apps/{app}/vnc-password`
+Set or regenerate the app's VNC password. Body `{}` generates a new one; `{"password": "<str>"}` sets it (6-64 printable ASCII characters, no spaces). Running browsers keep the old password until they start again (for example `POST /v1/browsers/{b}/restart`).
+```json
+{ "vncPassword": "<new-password>" }
+```
+
 ### `DELETE /v1/admin/apps/{app}`
 Destroy all running browsers belonging to `{app}` and delete its stored data. Returns `{}`.
+
+### Admin page (`GET /admin`)
+
+A server-rendered HTML page (no JavaScript) listing browsers and one-click links to their KasmVNC viewers. `GET /` redirects here.
+
+- Without credentials the server answers `401` with a Basic-auth challenge, so a browser shows a login prompt. Enter the token as the **password**.
+- The **admin token** lists every app; an **app token** lists only that app's browsers.
+- For each app the page shows the VNC user name and password. For each browser it shows the state, profile, screen size, an "open" link with the login embedded (`scheme://user:password@host:port/`) and the plain viewer URL. A browser with its own password also shows it.
+- The host in the links is `FOXTROTD_VNC_HOST` if set, otherwise the host of the `/admin` request.
+- Responses carry `Cache-Control: no-store` and `Referrer-Policy: no-referrer`, because the links contain logins.
 
 ---
 
@@ -129,7 +147,7 @@ Launch a new LibreWolf instance. All body fields are optional:
 | `dialogs` | `string` | `"native"` (default), `"accept"`, or `"dismiss"` for `alert`/`confirm`/`prompt`. |
 | `downloads` | `string` | `"allow"` (default) or `"deny"`. |
 | `idleTimeoutS` | `number` | Non-negative seconds with no active WebSocket sessions before auto-stopping. |
-| `vnc` | `boolean \| object` | `true` or `{"password": "<str>"}` (max 8 chars used by VncAuth). Exposes `vnc: {port, password}` in browser info. |
+| `vnc` | `boolean \| object` | `true` or `{}` starts a KasmVNC web viewer protected by the app's VNC password. `{"password": "<str>"}` gives this browser its own password (6-64 printable ASCII characters, no spaces). `false`/omitted: no viewer. A viewer can never run without a password. |
 
 Response (`201`):
 ```json
@@ -147,12 +165,18 @@ Response (`201`):
 }
 ```
 
+With `vnc` enabled the browser object also carries the viewer's address and login:
+```json
+"vnc": { "port": 5900, "scheme": "http", "username": "foxtrot", "password": "<effective password>" }
+```
+Open `scheme://host:port/` and sign in with that user name and password, or use the links on the `/admin` page. The viewer is KasmVNC's web client; native VNC clients are not supported. The viewer port comes from the pool `FOXTROTD_VNC_PORT_BASE` + `FOXTROTD_VNC_PORT_COUNT`. KasmVNC also opens an internal RFB port at the viewer port + 1000, which should not be published.
+
 States: `starting`, `ready`, `restarting`, `stopped`, `crashed`. Wait until `state` becomes `"ready"` (via polling `GET /v1/browsers/{b}` or listening to `browser.state` on WebSocket) before issuing browser commands.
 
 ### Other Browser Endpoints
 - `GET /v1/browsers` → `{ "browsers": [<browser>, ...] }`
 - `GET /v1/browsers/{b}` → `{ "browser": <browser> }`
-- `POST /v1/browsers/{b}/restart` → Restarts the browser process group → `{ "browser": <browser> }`
+- `POST /v1/browsers/{b}/restart` → Restarts the browser process group (VNC password changes apply) → `{ "browser": <browser> }`
 - `DELETE /v1/browsers/{b}` → Stops and removes the browser (and ephemeral profile) → `{}`
 - `GET /v1/browsers/{b}/capabilities` → Returns the browser's `hello` payload (`agent`, `protocol`, `browser`, `api: {methods, events}`, `modules`, `ts`). Returns `503` if not connected yet.
 - `GET /v1/browsers/{b}/downloads` → `{ "downloads": [{ "name": "file.pdf", "size": 4096 }] }`
@@ -364,8 +388,9 @@ Events have no `id` field and include `"v": 2`, `"seq": int`, and `"ts": int` (e
    curl -s -X POST http://localhost:8787/v1/browsers \
      -H "Authorization: Bearer $T" \
      -H "Content-Type: application/json" \
-     -d '{"screen":"1280x800"}'
+     -d '{"screen":"1280x800","vnc":true}'
    ```
 3. **Wait for readiness**: Poll `GET /v1/browsers/<id>` until `"state": "ready"`, or connect immediately to `ws://localhost:8787/v1/browsers/<id>/session` and wait for `{"type": "browser.state", "state": "ready"}`.
 4. **Drive the browser** over WebSocket, `POST /v1/browsers/<id>/rpc`, or REST (`/v1/browsers/<id>/tabs`, etc.).
-5. **Clean up**: `DELETE /v1/browsers/<id>`.
+5. **Watch it**: open `http://localhost:8787/admin`, enter the token as the password, and follow the browser's "open" link.
+6. **Clean up**: `DELETE /v1/browsers/<id>`.
