@@ -13,7 +13,8 @@ docker compose up --build
 ```
 
 Create an app (tenant); the app token and the app's VNC password are shown once
-in the response (the VNC password can be read again on `/admin`):
+in the response (the VNC password can be read again on `/admin`). Apps can also
+be created and deleted on the `/admin` page with the admin token.
 
 ```sh
 curl -s -X POST localhost:8787/v1/admin/apps \
@@ -36,16 +37,19 @@ curl -s -X POST localhost:8787/v1/browsers/<id>/rpc -H "Authorization: Bearer $T
 
 `examples/quickstart.py` does the same over a WebSocket session.
 
-## Watching a browser (KasmVNC)
+## Watching a browser (VNC)
 
-Create the browser with `"vnc": true`. Each such browser gets a KasmVNC web
-viewer on a port from the VNC pool (default 5900-5963; publish that range in
-`docker-compose.yml`).
+Create the browser with `"vnc": true`. This reserves a port from the VNC pool
+(default 5900-5963; publish that range in `docker-compose.yml`) but starts
+nothing. The viewer starts when you press **open** on `/admin`: `x11vnc` is
+attached to the running browser and a noVNC web viewer is served on the
+browser's port. It stops again after `FOXTROTD_VNC_IDLE_S` seconds with nobody
+connected (default 300; `0` never stops it), and whenever the browser restarts.
 
 Open `http://localhost:8787/admin`. Your browser asks for a login: type your
 token as the **password** (the user name is ignored). The page is plain HTML,
-with no JavaScript, and lists browsers with a link that opens each viewer already
-signed in.
+with no JavaScript. Pressing **open** in a browser's row starts its viewer if
+needed and opens it in a new tab, already signed in.
 
 - The **admin token** lists every application. An **app token** lists only that app.
 - Every browser of an application shares the application's VNC password. It is
@@ -54,19 +58,29 @@ signed in.
   (6-64 printable ASCII characters, no spaces).
 - Rotate or set an application's password with
   `POST /v1/admin/apps/{app}/vnc-password` (body `{}` to generate, or
-  `{"password": "..."}`). Running browsers use the new password after a restart
-  (`POST /v1/browsers/{b}/restart`, or the Restart button on `/admin`).
-- The links embed the login, so treat the `/admin` page like a password. Viewers
+  `{"password": "..."}`). The new password applies immediately.
+- The viewer links embed the login, so treat them like a password. Viewers
   use plain HTTP by default; set `FOXTROTD_VNC_TLS=1` with a certificate, or put
   a TLS-terminating reverse proxy in front.
 
-## Restarting and downloads on `/admin`
+## Actions, logs and downloads on `/admin`
 
-- Every browser row has a **Restart** button. It does the same as
-  `POST /v1/browsers/{b}/restart`: the browser processes are stopped and started
-  again. Open tabs are lost, the profile (also an ephemeral one) is kept, and the
-  VNC password is re-read. The form carries a CSRF token, so reload the page if a
-  restart is refused after the admin token changed.
+- Every browser row has three actions: **open** (see above), **restart** and
+  **delete**.
+- **restart** does the same as `POST /v1/browsers/{b}/restart`: the browser
+  processes are stopped and started again. Open tabs are lost, the profile (also
+  an ephemeral one) is kept, and a running viewer is stopped.
+- **delete** asks for confirmation and then removes the browser with all of its
+  data: its downloads, add-ons, log and profile. Unlike `DELETE /v1/browsers/{b}`
+  this also deletes a named persistent profile.
+- With the admin token the page can also **create** an application (its token is
+  shown once) and **delete** one, which removes all of its browsers, profiles and
+  blobs.
+- Under each browser row a collapsible **Log** shows the end of that browser's
+  log (X server, window manager, LibreWolf, viewer). The admin token also sees a
+  collapsible **Manager log** at the bottom of the page.
+- The forms carry a CSRF token, so reload the page if an action is refused after
+  the admin token changed.
 - Files a browser downloads are stored in a dedicated directory and listed in the
   **Downloads** column with a link and the time they expire (UTC). The links use
   the same login as the page. Finished files are deleted `FOXTROTD_DOWNLOAD_TTL_S`
@@ -88,11 +102,12 @@ Copy `.env.example` to `.env`. Process environment variables override `.env`.
 | `FOXTROTD_HOST` / `FOXTROTD_PORT` | `0.0.0.0` / `8787` | listen address |
 | `FOXTROTD_DATA` / `FOXTROTD_RUN` | `/data` / `/run/foxtrotd` | state and runtime directories |
 | `FOXTROTD_UID_BASE` / `FOXTROTD_UID_COUNT` | `20000` / `64` | uid pool for `ISOLATION=uid` |
-| `FOXTROTD_VNC_PORT_BASE` / `FOXTROTD_VNC_PORT_COUNT` | `5900` / `64` | KasmVNC web viewer port pool (each viewer also uses port + 1000 internally) |
+| `FOXTROTD_VNC_PORT_BASE` / `FOXTROTD_VNC_PORT_COUNT` | `5900` / `64` | VNC web viewer port pool |
+| `FOXTROTD_VNC_IDLE_S` | `300` | seconds a viewer runs with nobody connected before it is stopped (`0`: never) |
 | `FOXTROTD_VNC_USER` | `foxtrot` | basic-auth user name of every viewer |
-| `FOXTROTD_VNC_HOST` | empty | host name used in `/admin` links (empty: the host you opened `/admin` with) |
+| `FOXTROTD_VNC_HOST` | empty | host name used in viewer links (empty: the host you opened `/admin` with) |
 | `FOXTROTD_VNC_TLS` / `FOXTROTD_VNC_CERT` / `FOXTROTD_VNC_KEY` | off | serve viewers over HTTPS with this certificate and key |
-| `FOXTROTD_XVNC` / `FOXTROTD_KASM_WWW` | autodetected | KasmVNC server binary and web root |
+| `FOXTROTD_X11VNC` / `FOXTROTD_NOVNC_WWW` | on `PATH` / `/usr/share/novnc` | x11vnc binary and noVNC web root |
 | `FOXTROTD_DOWNLOAD_TTL_S` | `3600` | seconds a finished download stays available before it is deleted (`0`: until the browser is removed) |
 | `FOXTROTD_BROWSER_ENV` | empty | extra `K=V,K=V` environment for LibreWolf |
 | `FOXTROTD_EVENT_BUFFER` | `2000` | events kept per browser for `?since=` |

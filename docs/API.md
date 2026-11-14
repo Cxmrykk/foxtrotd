@@ -38,7 +38,7 @@ The `/admin` pages additionally accept HTTP Basic authentication so that a brows
 | --- | --- | --- |
 | `bad_request`, `unknown_type`, `script_error` | `400` | Invalid input, unknown envelope type, or JS error |
 | `unauthorized` | `401` | Missing or invalid bearer token |
-| `forbidden` | `403` | Restricted pref, reserved envelope prefix, or a missing/invalid CSRF token on an `/admin` form |
+| `forbidden` | `403` | Restricted pref, reserved envelope prefix, a missing/invalid CSRF token on an `/admin` form, or an app token on an admin-only `/admin` action |
 | `not_found` | `404` | Missing app, browser, profile, blob, download, script, module, or API |
 | `conflict` | `409` | Duplicate app/subscription ID, or profile already in use |
 | `too_large` | `413` | Payload exceeds `64 MiB` |
@@ -46,7 +46,7 @@ The `/admin` pages additionally accept HTTP Basic authentication so that a brows
 | `internal` | `500` | Unexpected manager error |
 | `browser_not_ready` | `503` | Browser is not in `ready` state or agent disconnected |
 | `timeout` | `504` | Command/navigation/script exceeded deadline |
-| `navigation_failed`, `no_frame`, `navigated`, `disconnected`, `csp_blocked`, `input_failed`, `calibration_failed`, `client_error`, `exception` | `502` | Browser/add-on/input runtime failure |
+| `navigation_failed`, `no_frame`, `navigated`, `disconnected`, `csp_blocked`, `input_failed`, `calibration_failed`, `client_error`, `viewer_failed`, `exception` | `502` | Browser/add-on/input/viewer runtime failure |
 
 - **WebSocket / RPC envelope errors** return:
 
@@ -83,7 +83,7 @@ Rotate an app's token (immediately invalidating the previous token).
 ```
 
 ### `POST /v1/admin/apps/{app}/vnc-password`
-Set or regenerate the app's VNC password. Body `{}` generates a new one; `{"password": "<str>"}` sets it (6-64 printable ASCII characters, no spaces). Running browsers keep the old password until they start again (for example `POST /v1/browsers/{b}/restart`, or the Restart button on `/admin`).
+Set or regenerate the app's VNC password. Body `{}` generates a new one; `{"password": "<str>"}` sets it (6-64 printable ASCII characters, no spaces). Viewers check the password on every request, so the change applies immediately, also to viewers that are running.
 ```json
 { "vncPassword": "<new-password>" }
 ```
@@ -93,29 +93,53 @@ Destroy all running browsers belonging to `{app}` and delete its stored data. Re
 
 ### Admin page (`GET /admin`)
 
-A server-rendered HTML page (no JavaScript) listing browsers, one-click links to their KasmVNC viewers, their downloaded files, and a restart button for each browser. `GET /` redirects here.
+A server-rendered HTML page (no JavaScript) listing browsers with their downloads, their logs and three actions each: open the VNC viewer, restart, delete. With the admin token it also creates and deletes applications. `GET /` redirects here.
 
 - Without credentials the server answers `401` with a Basic-auth challenge, so a browser shows a login prompt. Enter the token as the **password**.
 - The **admin token** lists every app; an **app token** lists only that app's browsers.
-- For each app the page shows the VNC user name and password. For each browser it shows the state, profile, screen size, an "open" link with the login embedded (`scheme://user:password@host:port/`) and the plain viewer URL. A browser with its own password also shows it.
+- For each app the page shows the VNC user name and password. For each browser it shows the state, profile and screen size. The **VNC** column shows whether the viewer is `running` or `stopped`, the plain viewer URL and, for a browser with its own password, that password.
 - The **Downloads** column lists the browser's finished downloads (see section 4) with a link, the size and, when `FOXTROTD_DOWNLOAD_TTL_S` is not `0`, the time the file expires (UTC).
-- The **Actions** column holds a **Restart** button (a small form).
-- The host in the links is `FOXTROTD_VNC_HOST` if set, otherwise the host of the `/admin` request.
-- Responses carry `Cache-Control: no-store` and `Referrer-Policy: no-referrer`, because the links contain logins.
+- The **Actions** heading spans three columns: **open**, **restart** and **delete**. They are drawn as text links. `open` and `restart` are small forms (POST with a CSRF token); `delete` links to a confirmation page.
+- Under each browser row a collapsible **Log** (`<details>`) shows the last 16 KiB of the browser's log: the combined output of its X server, window manager, LibreWolf and VNC server.
+- With the admin token the page also has a **New application** form, a **delete application** link per app, and a collapsible **Manager log** with the manager's last 500 log records.
+- The host in viewer links is `FOXTROTD_VNC_HOST` if set, otherwise the host of the `/admin` request.
+- Responses carry `Cache-Control: no-store` and `Referrer-Policy: no-referrer`, because the page shows logins.
+
+All `/admin` forms share these rules:
+
+- Authentication is the same as for `/admin` (Basic or Bearer, admin token or app token). An app token can only act on its own app's browsers; any other browser answers `404 not_found`.
+- The body is a form (`application/x-www-form-urlencoded`) with a `csrf` field: an HMAC of the action, its target and the token, which the page embeds in each form. A missing or wrong value answers `403 forbidden`. Browsers resend cached Basic credentials on cross-site form posts, so the credentials alone are not enough.
+- CSRF tokens are tied to the admin token and to the login that rendered the page. Reload `/admin` after rotating either.
+- Errors are JSON, as everywhere else.
+
+### `POST /admin/browsers/{b}/open`
+Starts the browser's VNC viewer if it is not running and answers `303 See Other` with `Location` set to the viewer URL, with the login embedded. This is the only way to start a viewer.
+
+- The browser must have been created with `vnc` (otherwise `404 not_found`) and must have a display (otherwise `503 browser_not_ready`). A viewer that cannot start answers `502 viewer_failed`; the reason is in the browser's log.
+- The viewer stops after `FOXTROTD_VNC_IDLE_S` seconds without a connected viewer (default `300`; `0` never stops it) and whenever the browser stops or restarts. Press open again to start it.
 
 ### `POST /admin/browsers/{b}/restart`
-Restarts one browser, exactly like `POST /v1/browsers/{b}/restart`. It is the target of the Restart form on `/admin`.
+Restarts one browser, exactly like `POST /v1/browsers/{b}/restart`.
 
-- Authentication is the same as for `/admin` (Basic or Bearer, admin token or app token). An app token can only restart its own app's browsers; any other browser answers `404 not_found`.
-- The body is a form (`application/x-www-form-urlencoded`) with one field, `csrf`: an HMAC of the browser id and the token, which the `/admin` page embeds in each form. A missing or wrong value answers `403 forbidden`. Browsers resend cached Basic credentials on cross-site form posts, so the credentials alone are not enough.
 - Success answers `303 See Other` with `Location: /admin`. The request returns once the old processes are stopped and the new ones are started (a few seconds); the browser itself reports `ready` a little later.
-- Open tabs are lost. The profile (also an ephemeral one) and the download directory are kept. Application or browser VNC passwords are re-read.
-- Tokens of the form are tied to the admin token and to the login that rendered the page. Reload `/admin` after rotating either.
+- Open tabs are lost. The profile (also an ephemeral one) and the download directory are kept. A running viewer is stopped.
+
+### `GET /admin/browsers/{b}/delete` and `POST /admin/browsers/{b}/delete`
+`GET` renders a confirmation page and changes nothing. `POST` (with `csrf`) stops the browser and deletes all of its data, then answers `303` to `/admin`.
+
+- Deleted: the browser's directory (home, downloads, sideloaded add-ons, log, ephemeral profile) and its runtime directory.
+- Unlike `DELETE /v1/browsers/{b}`, a named persistent profile used by the browser is deleted as well. The confirmation page names it.
+
+### `POST /admin/apps`
+Admin token only (an app token answers `403 forbidden`). Form fields: `csrf` and `name` (`^[a-z0-9][a-z0-9_-]{0,62}$`). Creates an app with the default quotas, like `POST /v1/admin/apps`, and answers `201` with an HTML page that shows the app token **once** and the app's VNC password.
+
+### `GET /admin/apps/{app}/delete` and `POST /admin/apps/{app}/delete`
+Admin token only. `GET` renders a confirmation page and changes nothing. `POST` (with `csrf`) does the same as `DELETE /v1/admin/apps/{app}`: every browser of the app is destroyed and its profiles, blobs and other stored data are deleted. Answers `303` to `/admin`.
 
 ### `GET /admin/downloads/{b}/{name}`
 Downloads one finished file of browser `{b}`. This is the link target in the **Downloads** column.
 
-- Authentication and scoping are the same as for `POST /admin/browsers/{b}/restart`.
+- Authentication and scoping are the same as for the forms above.
 - Files that are unfinished (`*.part`), expired, not regular files or symlinks answer `404 not_found`.
 - The response is always `application/octet-stream` with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox` and `Cache-Control: no-store`. `Range` and `HEAD` are not supported.
 
@@ -164,8 +188,8 @@ Launch a new LibreWolf instance. All body fields are optional:
 | `resistFingerprinting` | `boolean` | Sets `privacy.resistFingerprinting`. |
 | `dialogs` | `string` | `"native"` (default), `"accept"`, or `"dismiss"` for `alert`/`confirm`/`prompt`. |
 | `downloads` | `string` | `"allow"` (default) or `"deny"`. Allowed downloads are saved to the browser's download directory and offered for a limited time (see below). |
-| `idleTimeoutS` | `number` | Non-negative seconds with no active WebSocket sessions before auto-stopping. |
-| `vnc` | `boolean \| object` | `true` or `{}` starts a KasmVNC web viewer protected by the app's VNC password. `{"password": "<str>"}` gives this browser its own password (6-64 printable ASCII characters, no spaces). `false`/omitted: no viewer. A viewer can never run without a password. |
+| `idleTimeoutS` | `number` | Non-negative seconds with no active WebSocket session and no connected VNC viewer before auto-stopping. |
+| `vnc` | `boolean \| object` | `true` or `{}` lets the browser be watched through a VNC web viewer protected by the app's VNC password. `{"password": "<str>"}` gives this browser its own password (6-64 printable ASCII characters, no spaces). `false`/omitted: no viewer. A viewer can never run without a password. The viewer is not started here; see below. |
 
 Response (`201`):
 ```json
@@ -183,19 +207,19 @@ Response (`201`):
 }
 ```
 
-With `vnc` enabled the browser object also carries the viewer's address and login:
+With `vnc` enabled the browser object also carries the viewer's address, login and state:
 ```json
-"vnc": { "port": 5900, "scheme": "http", "username": "foxtrot", "password": "<effective password>" }
+"vnc": { "port": 5900, "scheme": "http", "username": "foxtrot", "password": "<effective password>", "running": false }
 ```
-Open `scheme://host:port/` and sign in with that user name and password, or use the links on the `/admin` page. The viewer is KasmVNC's web client; native VNC clients are not supported. The viewer port comes from the pool `FOXTROTD_VNC_PORT_BASE` + `FOXTROTD_VNC_PORT_COUNT`. KasmVNC also opens an internal RFB port at the viewer port + 1000, which should not be published.
+The viewer port comes from the pool `FOXTROTD_VNC_PORT_BASE` + `FOXTROTD_VNC_PORT_COUNT` and is reserved for the browser's lifetime, but nothing listens on it while `running` is `false`. The viewer starts when **open** is pressed on the `/admin` page (`POST /admin/browsers/{b}/open`, section 2) and stops after `FOXTROTD_VNC_IDLE_S` seconds without a connected viewer, or when the browser stops or restarts. While it runs, open `scheme://host:port/` and sign in with that user name and password. The viewer is noVNC, a web client; native VNC clients are not supported.
 
 States: `starting`, `ready`, `restarting`, `stopped`, `crashed`. Wait until `state` becomes `"ready"` (via polling `GET /v1/browsers/{b}` or listening to `browser.state` on WebSocket) before issuing browser commands.
 
 ### Other Browser Endpoints
 - `GET /v1/browsers` → `{ "browsers": [<browser>, ...] }`
 - `GET /v1/browsers/{b}` → `{ "browser": <browser> }`
-- `POST /v1/browsers/{b}/restart` → Restarts the browser process group (VNC password changes apply). Concurrent restarts of the same browser are serialised. → `{ "browser": <browser> }`
-- `DELETE /v1/browsers/{b}` → Stops and removes the browser (and ephemeral profile, and its downloads) → `{}`
+- `POST /v1/browsers/{b}/restart` → Restarts the browser process group (a running VNC viewer is stopped). Concurrent restarts of the same browser are serialised. → `{ "browser": <browser> }`
+- `DELETE /v1/browsers/{b}` → Stops and removes the browser (and ephemeral profile, and its downloads). A named persistent profile is kept. → `{}`
 - `GET /v1/browsers/{b}/capabilities` → Returns the browser's `hello` payload (`agent`, `protocol`, `browser`, `api: {methods, events}`, `modules`, `ts`). Returns `503` if not connected yet.
 
 ### Downloads
@@ -401,7 +425,7 @@ Events have no `id` field and include `"v": 2`, `"seq": int`, and `"ts": int` (e
 
 ## 8. Minimal End-to-End Flow
 
-1. **Create an app** (one-time, using admin token):
+1. **Create an app** (one-time, using admin token; or use the **New application** form on `/admin`):
    ```sh
    curl -s -X POST http://localhost:8787/v1/admin/apps \
      -H "Authorization: Bearer $FOXTROTD_ADMIN_TOKEN" \
@@ -417,6 +441,5 @@ Events have no `id` field and include `"v": 2`, `"seq": int`, and `"ts": int` (e
    ```
 3. **Wait for readiness**: Poll `GET /v1/browsers/<id>` until `"state": "ready"`, or connect immediately to `ws://localhost:8787/v1/browsers/<id>/session` and wait for `{"type": "browser.state", "state": "ready"}`.
 4. **Drive the browser** over WebSocket, `POST /v1/browsers/<id>/rpc`, or REST (`/v1/browsers/<id>/tabs`, etc.).
-5. **Watch it**: open `http://localhost:8787/admin`, enter the token as the password, and follow the browser's "open" link. Use the **Restart** button there to restart the browser, and the **Downloads** column to fetch files it downloaded (they expire after `FOXTROTD_DOWNLOAD_TTL_S` seconds).
+5. **Watch it**: open `http://localhost:8787/admin`, enter the token as the password, and press **open** in the browser's row; this starts the viewer and opens it. Use **restart** and **delete** there to restart or remove the browser, the **Log** under the row to read its log, and the **Downloads** column to fetch files it downloaded (they expire after `FOXTROTD_DOWNLOAD_TTL_S` seconds).
 6. **Clean up**: `DELETE /v1/browsers/<id>`.
-

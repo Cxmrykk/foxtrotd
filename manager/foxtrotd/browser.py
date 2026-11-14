@@ -21,6 +21,7 @@ from . import PROTOCOL, provision
 from .errors import Problem
 from .input import Input
 from .store import check_name, check_vnc_password
+from .viewer import Viewer
 
 log = logging.getLogger("foxtrotd.browser")
 
@@ -29,13 +30,7 @@ MAX_TIMEOUT_MS = 10 * 60 * 1000
 INTERNAL_PREFIXES = ("agent", "session", "hello", "chunk")
 CREATE_KEYS = {"profile", "screen", "proxy", "prefs", "extensions", "modules",
                "resistFingerprinting", "dialogs", "downloads", "idleTimeoutS", "vnc"}
-# KasmVNC also opens a native RFB port. It sits this far above the web port and
-# is not published by docker-compose. It has no RFB-level authentication (the
-# web client cannot answer a VncAuth challenge), so it must never be published:
-# the web port, with basic auth, is the only authenticated entry point.
-# (Do not add -localhost to bind it to loopback: together with -interface
-# KasmVNC then binds the web port twice and fails with "Address already in use".)
-RFB_PORT_OFFSET = 1000
+LOG_TAIL_BYTES = 16 * 1024  # how much of browser.log the /admin page shows
 
 
 def _read_display(fd: int) -> str:
@@ -186,6 +181,7 @@ class Browser:
         self.uid = None
         self.vnc_port = None
         self.vnc_password = None  # per-browser override; None means the application's password
+        self.viewer = None  # set by the registry for browsers created with "vnc"
         self.hello = None
         self.seq = 0
         self.events = deque(maxlen=self.cfg.event_buffer)
@@ -225,6 +221,8 @@ class Browser:
                 "scheme": "https" if self.cfg.vnc_tls else "http",
                 "username": self.cfg.vnc_user,
                 "password": self.vnc_secret,
+                # The viewer only listens after "open" was pressed on /admin.
+                "running": bool(self.viewer and self.viewer.running),
             }
         return out
 
@@ -238,6 +236,28 @@ class Browser:
 
     def touch(self):
         self.last_activity = time.monotonic()
+
+    def log_tail(self, limit: int = LOG_TAIL_BYTES) -> str:
+        """The end of browser.log (X server, openbox, LibreWolf, x11vnc). The browser's user owns
+        the directory, so the file is opened without following symlinks and must be regular."""
+        try:
+            fd = os.open(self.dir / "browser.log", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return ""
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return ""
+            start = max(0, st.st_size - limit)
+            data = os.pread(fd, limit, start)
+        except OSError:
+            return ""
+        finally:
+            os.close(fd)
+        text = data.decode("utf-8", errors="replace")
+        if start:
+            text = text.partition("\n")[2]  # drop the partial first line
+        return text
 
     # ---- downloads ------------------------------------------------------------
     # The browser may run under another uid and controls this directory, so nothing
@@ -401,26 +421,6 @@ class Browser:
             return {}
         return {"user": self.uid, "group": self.uid, "extra_groups": []}
 
-    def _write_kasmpasswd(self):
-        """Write $HOME/.kasmpasswd with the effective VNC password (basic auth for the web viewer)."""
-        tool = shutil.which("kasmvncpasswd")
-        if not tool:
-            raise RuntimeError("kasmvncpasswd is not installed")
-        (self.home / ".vnc").mkdir(parents=True, exist_ok=True)
-        path = self.home / ".kasmpasswd"
-        path.unlink(missing_ok=True)  # the tool appends users, so always start clean
-        secret = self.vnc_secret
-        env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": str(self.home)}
-        try:
-            subprocess.run([tool, "-u", self.cfg.vnc_user, "-wo"], input=f"{secret}\n{secret}\n".encode(),
-                           env=env, capture_output=True, check=True)
-        except subprocess.CalledProcessError as e:
-            detail = (e.stderr or e.stdout or b"").decode(errors="replace").strip()
-            raise RuntimeError(f"kasmvncpasswd failed: {detail}") from None
-        if not path.is_file():
-            raise RuntimeError("kasmvncpasswd did not create .kasmpasswd")
-        os.chmod(path, 0o600)
-
     def _provision(self):
         for d in (self.dir, self.home, self.downloads, self.profile, self.run):
             d.mkdir(parents=True, exist_ok=True)
@@ -434,8 +434,6 @@ class Browser:
         provision.write_prefs(self.profile, self.home, provision.build_prefs(self.spec, self.downloads))
         provision.write_native_manifest(self.home, self.cfg)
         provision.write_xauthority(self.xauth)
-        if self.vnc_port:
-            self._write_kasmpasswd()  # runs on every start, so a rotated password applies on restart
         self.socket.unlink(missing_ok=True)
         if self.uid is not None:
             for d in (self.dir, self.profile, self.run):
@@ -465,28 +463,10 @@ class Browser:
         self._log = open(self.dir / "browser.log", "ab")
         width, height = self.screen
         r_fd, w_fd = os.pipe()
-        if self.vnc_port:
-            xvnc = self.cfg.xvnc or shutil.which("Xkasmvnc") or shutil.which("Xvnc")
-            if not xvnc:
-                os.close(r_fd)
-                os.close(w_fd)
-                raise RuntimeError("KasmVNC is not installed (no Xkasmvnc or Xvnc)")
-            cmd = [xvnc, "-displayfd", str(w_fd), "-geometry", f"{width}x{height}", "-depth", "24",
-                   # The web client authenticates with basic auth (.kasmpasswd) and cannot answer an
-                   # RFB password challenge, so RFB-level security is off. Never publish the RFB port.
-                   "-SecurityTypes", "None",
-                   "-rfbport", str(self.vnc_port + RFB_PORT_OFFSET),
-                   "-websocketPort", str(self.vnc_port),
-                   "-httpd", self.cfg.kasm_www,
-                   "-interface", "0.0.0.0",
-                   "-KasmPasswordFile", str(self.home / ".kasmpasswd"),
-                   "-AlwaysShared",
-                   "-auth", str(self.xauth), "-nolisten", "tcp"]
-            if self.cfg.vnc_tls:
-                cmd += ["-sslOnly", "-cert", self.cfg.vnc_cert, "-key", self.cfg.vnc_key]
-        else:
-            cmd = ["Xvfb", "-displayfd", str(w_fd), "-screen", "0", f"{width}x{height}x24",
-                   "-auth", str(self.xauth), "-nolisten", "tcp", "-noreset"]
+        # Every browser runs on Xvfb. A VNC viewer, if one is opened from /admin, attaches
+        # to this display later (see viewer.py), so watching never needs a restart.
+        cmd = ["Xvfb", "-displayfd", str(w_fd), "-screen", "0", f"{width}x{height}x24",
+               "-auth", str(self.xauth), "-nolisten", "tcp", "-noreset"]
         try:
             xproc = await self._spawn(cmd, {}, pass_fds=(w_fd,), group=0)
         except BaseException:
@@ -524,6 +504,10 @@ class Browser:
                 t.cancel()
 
     async def _kill_procs(self):
+        if self.viewer:
+            # The display is about to go away; the viewer has to be opened again afterwards.
+            with contextlib.suppress(Exception):
+                await self.viewer.stop()
         procs, self.procs = self.procs, []
         if self.pgid:
             for sig, grace in ((signal.SIGTERM, 5), (signal.SIGKILL, 2)):
@@ -585,7 +569,9 @@ class Browser:
             await self.stop()
             self.start()
 
-    async def destroy(self):
+    async def destroy(self, wipe_profile: bool = False):
+        """Stop the browser and delete its directory (home, downloads, ephemeral profile, sideloaded
+        add-ons, log). With wipe_profile, a named persistent profile is deleted as well."""
         await self.stop()
         await self.link.close()
         for task in list(self._bg):
@@ -593,6 +579,8 @@ class Browser:
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, lambda: shutil.rmtree(self.dir, ignore_errors=True))
         await loop.run_in_executor(None, lambda: shutil.rmtree(self.run, ignore_errors=True))
+        if wipe_profile and not self.ephemeral:
+            await loop.run_in_executor(None, lambda: shutil.rmtree(self.profile, ignore_errors=True))
 
     # ---- commands -------------------------------------------------------------
 
@@ -696,12 +684,20 @@ class Registry:
             now = time.monotonic()
             for b in list(self.browsers.values()):
                 idle = b.spec["idleTimeoutS"]
-                if b.sessions:
-                    b.touch()
+                viewer = b.viewer
+                if b.sessions or (viewer and viewer.clients):
+                    b.touch()  # somebody driving or watching the browser counts as activity
                 elif idle and b.state not in ("stopped", "crashed") and now - b.last_activity > idle:
                     log.info("browser %s: idle for %s s, stopping", b.id, idle)
                     with contextlib.suppress(Exception):
                         await b.stop()
+                if viewer and viewer.started:
+                    # Stop a viewer whose x11vnc died, or that nobody has been connected to
+                    # for FOXTROTD_VNC_IDLE_S seconds. It starts again on the next "open".
+                    limit = self.cfg.vnc_idle_s
+                    if not viewer.running or (limit and viewer.idle_seconds() > limit):
+                        with contextlib.suppress(Exception):
+                            await viewer.stop()
                 if self.cfg.download_ttl_s:
                     with contextlib.suppress(Exception):
                         await loop.run_in_executor(None, b.purge_downloads)
@@ -866,7 +862,10 @@ class Registry:
             if vnc is not False:
                 if not self.free_vnc:
                     raise Problem("quota_exceeded", "no free VNC port")
+                # The port is only reserved here. Nothing listens on it until the viewer
+                # is opened from /admin.
                 b.vnc_port = self.free_vnc.pop(0)
+                b.viewer = Viewer(b)
                 if isinstance(vnc, dict):
                     b.vnc_password = vnc.get("password")  # None keeps the application's password
         except BaseException:
@@ -877,13 +876,13 @@ class Registry:
         b.start()
         return b
 
-    async def destroy(self, b: Browser):
+    async def destroy(self, b: Browser, wipe_profile: bool = False):
         self.browsers.pop(b.id, None)
         for s in list(b.sessions):
             if s.on_overflow:
                 s.on_overflow()  # closes the session's WebSocket
         try:
-            await b.destroy()
+            await b.destroy(wipe_profile)
         finally:
             self._release(b)
 

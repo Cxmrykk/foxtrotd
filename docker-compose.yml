@@ -6,8 +6,8 @@ services:
       - .env
     ports:
       - "${FOXTROTD_PORT:-8787}:${FOXTROTD_PORT:-8787}"
-      # KasmVNC web viewers (browsers created with "vnc"). Publish only this pool;
-      # the internal RFB ports (pool + 1000) must stay unpublished.
+      # VNC web viewers (browsers created with "vnc"). A port only answers while its
+      # viewer is running, that is after "open" was pressed on /admin.
       - "5900-5963:5900-5963"
     volumes:
       - foxtrotd-data:/data

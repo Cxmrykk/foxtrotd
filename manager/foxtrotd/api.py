@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import time
+from collections import deque
 from urllib.parse import quote
 
 import aiohttp
@@ -26,6 +27,34 @@ log = logging.getLogger("foxtrotd.api")
 
 PAGE_ACTIONS = {"query", "click", "type", "press", "scroll", "select", "upload", "wait_for", "text", "html", "eval"}
 ENVELOPE_KEYS = ("v", "type", "id")
+
+# Submit controls on /admin are drawn as text links. They stay form posts so that
+# every state change is a POST with a CSRF token and the page needs no JavaScript.
+PAGE_STYLE = (
+    "<style>"
+    "form.inline{display:inline;margin:0}"
+    "input.link{appearance:none;-webkit-appearance:none;background:none;border:0;padding:0;margin:0;"
+    "font:inherit;color:#0000ee;color:LinkText;text-decoration:underline;cursor:pointer}"
+    "pre.log{max-height:24em;overflow:auto;margin:.5em 0;white-space:pre-wrap}"
+    "</style>"
+)
+PAGE_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+_CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")  # control characters that do not belong in a <pre>
+
+
+class LogBuffer(logging.Handler):
+    """Keeps the manager's most recent log lines in memory for the /admin page."""
+
+    def __init__(self, capacity: int = 500):
+        super().__init__(level=logging.INFO)
+        self.lines = deque(maxlen=capacity)
+        self.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+
+    def emit(self, record):
+        try:
+            self.lines.append(self.format(record))
+        except Exception:  # noqa: BLE001
+            self.handleError(record)
 
 
 def _json(data, status=200):
@@ -96,10 +125,11 @@ def _page_token(request):
 
 
 class Api:
-    def __init__(self, cfg, store: Store, reg: Registry):
+    def __init__(self, cfg, store: Store, reg: Registry, logs: LogBuffer | None = None):
         self.cfg = cfg
         self.store = store
         self.reg = reg
+        self.logs = logs
 
     # ---- auth and lookup ------------------------------------------------------
 
@@ -148,6 +178,21 @@ class Api:
             headers={"WWW-Authenticate": 'Basic realm="foxtrotd (the password is your token)"',
                      "Cache-Control": "no-store"})
 
+    @staticmethod
+    def _html(body: list, status: int = 200):
+        """One /admin page. The pages carry VNC logins and tokens: never cache them and never
+        leak them through a Referer."""
+        text = "\n".join([
+            "<!doctype html>",
+            '<html lang="en"><head><meta charset="utf-8"><title>foxtrotd</title>',
+            PAGE_STYLE,
+            "</head><body>",
+            *body,
+            "</body></html>",
+        ])
+        return web.Response(status=status, text=text, content_type="text/html", charset="utf-8",
+                            headers=dict(PAGE_HEADERS))
+
     def _page_auth(self, request):
         """(is_admin, app or None, token) for the /admin pages, or None when the login is missing or wrong."""
         token = _page_token(request)
@@ -168,19 +213,52 @@ class Api:
             raise Problem("not_found", "no such browser")
         return b
 
-    def _csrf(self, token: str, bid: str) -> str:
-        """Stateless CSRF token for the restart form. Browsers resend cached Basic credentials on
-        cross-site form posts, so the credentials alone do not prove the user meant the request."""
-        msg = f"restart:{bid}:{token}".encode()
+    def _page_app(self, auth, name: str) -> dict:
+        """An application for the admin-only pages."""
+        if not auth[0]:
+            raise Problem("forbidden", "only the admin token can manage applications")
+        app = self.store.apps.get(name)
+        if not app:
+            raise Problem("not_found", "no such app")
+        return app
+
+    def _csrf(self, token: str, action: str, target: str) -> str:
+        """Stateless CSRF token for one form on /admin, bound to the action, its target and the
+        login. Browsers resend cached Basic credentials on cross-site form posts, so the
+        credentials alone do not prove the user meant the request."""
+        msg = f"{action}:{target}:{token}".encode()
         return hmac.new(self.cfg.admin_token.encode(), msg, hashlib.sha256).hexdigest()
 
-    @staticmethod
-    def _vnc_urls(vnc: dict, host: str):
-        """(plain URL, URL with the login embedded)."""
-        base = f"{vnc['scheme']}://"
-        where = f"{host}:{vnc['port']}/"
-        login = f"{quote(vnc['username'], safe='')}:{quote(vnc['password'], safe='')}@"
-        return base + where, base + login + where
+    async def _check_csrf(self, request, token: str, action: str, target: str):
+        form = await request.post()
+        supplied = str(form.get("csrf", ""))
+        if not hmac.compare_digest(supplied.encode(), self._csrf(token, action, target).encode()):
+            raise Problem("forbidden", "missing or invalid CSRF token; reload /admin and try again")
+        return form
+
+    def _action(self, token: str, action: str, target: str, url: str, label: str, new_tab: bool = False) -> str:
+        """A one-field form whose submit control is drawn as a text link."""
+        extra = ' target="_blank" rel="noopener noreferrer"' if new_tab else ""
+        return (f'<form class="inline" method="post" action="{html.escape(url)}"{extra}>'
+                f'<input type="hidden" name="csrf" value="{self._csrf(token, action, target)}">'
+                f'<input class="link" type="submit" value="{html.escape(label)}"></form>')
+
+    def _vnc_host(self, request) -> str:
+        host = self.cfg.vnc_host or request.url.host or "localhost"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"  # IPv6 literal
+        return host
+
+    def _vnc_urls(self, b, host: str):
+        """(plain viewer URL, URL that opens the viewer signed in and connected)."""
+        scheme = "https" if self.cfg.vnc_tls else "http"
+        where = f"{host}:{b.vnc_port}/"
+        login = f"{quote(self.cfg.vnc_user, safe='')}:{quote(b.vnc_secret, safe='')}@"
+        page = "vnc.html?autoconnect=true&resize=scale"
+        if b.viewer and b.viewer.ticket:
+            # Lets noVNC open its WebSocket even in browsers that do not send basic auth there.
+            page += "&path=" + quote(f"websockify?ticket={b.viewer.ticket}", safe="")
+        return f"{scheme}://{where}", f"{scheme}://{login}{where}{page}"
 
     async def root(self, request):
         raise web.HTTPFound("/admin")
@@ -192,22 +270,33 @@ class Api:
         is_admin, app, token = auth
         apps = list(self.store.apps.values()) if is_admin else [app]
 
-        host = self.cfg.vnc_host or request.url.host or "localhost"
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"  # IPv6 literal
+        host = self._vnc_host(request)
         esc = html.escape
         ttl = self.cfg.download_ttl_s
+        idle = self.cfg.vnc_idle_s
 
         scope = "all applications" if is_admin else "application " + esc(apps[0]["name"])
         parts = [
-            "<!doctype html>",
-            '<html lang="en"><head><meta charset="utf-8"><title>foxtrotd</title></head><body>',
             "<h1>foxtrotd</h1>",
             f'<p>Showing {scope}. <a href="/admin">Refresh</a></p>',
         ]
         if ttl:
             parts.append(f"<p>Downloaded files are kept for {ttl // 60 if ttl >= 60 else ttl} "
                          f"{'minutes' if ttl >= 60 else 'seconds'} and then deleted.</p>")
+        if idle:
+            parts.append(f"<p>A VNC viewer starts when you press open and stops after {idle} seconds "
+                         "without a connected viewer, or when its browser restarts.</p>")
+        else:
+            parts.append("<p>A VNC viewer starts when you press open and runs until its browser stops "
+                         "or restarts.</p>")
+        if is_admin:
+            parts.append("<h2>New application</h2>")
+            parts.append(
+                '<form method="post" action="/admin/apps">'
+                f'<input type="hidden" name="csrf" value="{self._csrf(token, "create-app", "")}">'
+                '<label>Name <input type="text" name="name" required maxlength="63" '
+                'pattern="[a-z0-9][a-z0-9_-]{0,62}"></label> '
+                '<input class="link" type="submit" value="create"></form>')
         if not apps:
             parts.append("<p>No applications.</p>")
         for a in apps:
@@ -215,24 +304,27 @@ class Api:
             parts.append(
                 f"<p>VNC login for this application's browsers: user <code>{esc(self.cfg.vnc_user)}</code>, "
                 f"password <code>{esc(a['vncPassword'])}</code></p>")
+            if is_admin:
+                parts.append(f'<p><a href="/admin/apps/{quote(a["name"], safe="")}/delete">delete application</a></p>')
             browsers = self.reg.list(a)
             if not browsers:
                 parts.append("<p>No browsers.</p>")
                 continue
             parts.append('<table border="1" cellpadding="4" cellspacing="0">')
             parts.append("<tr><th>Browser</th><th>State</th><th>Profile</th><th>Screen</th>"
-                         "<th>VNC</th><th>Downloads</th><th>Actions</th></tr>")
+                         '<th>VNC</th><th>Downloads</th><th colspan="3">Actions</th></tr>')
             for b in browsers:
                 info = b.info()
-                vnc = info.get("vnc")
-                if vnc:
-                    plain, direct = self._vnc_urls(vnc, host)
-                    cell = (f'<a href="{esc(direct)}" target="_blank" rel="noopener noreferrer">open</a>'
-                            f" &middot; <code>{esc(plain)}</code>")
+                base = f"/admin/browsers/{quote(b.id, safe='')}"
+                if b.viewer:
+                    plain, _ = self._vnc_urls(b, host)
+                    cell = ("running" if b.viewer.running else "stopped") + f" &middot; <code>{esc(plain)}</code>"
                     if b.vnc_password:
                         cell += f" &middot; own password: <code>{esc(b.vnc_password)}</code>"
+                    open_cell = self._action(token, "open", b.id, f"{base}/open", "open", new_tab=True)
                 else:
                     cell = "no VNC"
+                    open_cell = "&ndash;"
                 profile = esc(info["profile"]) if info["profile"] else "(ephemeral)"
                 size = f"{info['screen']['width']}x{info['screen']['height']}"
 
@@ -249,30 +341,127 @@ class Api:
                 else:
                     downloads = "none"
 
-                restart = (f'<form method="post" action="/admin/browsers/{esc(b.id)}/restart">'
-                           f'<input type="hidden" name="csrf" value="{self._csrf(token, b.id)}">'
-                           '<button type="submit">Restart</button></form>')
+                restart_cell = self._action(token, "restart", b.id, f"{base}/restart", "restart")
+                delete_cell = f'<a href="{esc(base)}/delete">delete</a>'
                 parts.append(
                     f"<tr><td><code>{esc(info['id'])}</code></td><td>{esc(info['state'])}</td>"
                     f"<td>{profile}</td><td>{size}</td><td>{cell}</td><td>{downloads}</td>"
-                    f"<td>{restart}</td></tr>")
+                    f"<td>{open_cell}</td><td>{restart_cell}</td><td>{delete_cell}</td></tr>")
+                tail = _CTRL.sub("", b.log_tail())
+                parts.append(
+                    f'<tr><td colspan="9"><details><summary>Log of {esc(b.id)}</summary>'
+                    f'<pre class="log">{esc(tail) if tail else "(empty)"}</pre></details></td></tr>')
             parts.append("</table>")
-        parts.append("</body></html>")
-        # The page carries VNC logins: never cache it and never leak it through a Referer.
-        return web.Response(text="\n".join(parts), content_type="text/html", charset="utf-8",
-                            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+        if is_admin and self.logs is not None:
+            lines = _CTRL.sub("", "\n".join(self.logs.lines))
+            parts.append("<h2>Manager</h2>")
+            parts.append(f'<details><summary>Manager log</summary>'
+                         f'<pre class="log">{esc(lines) if lines else "(empty)"}</pre></details>')
+        return self._html(parts)
+
+    async def admin_open(self, request):
+        """Start the browser's VNC viewer if it is not running, then send the user to it."""
+        auth = self._page_auth(request)
+        if not auth:
+            return self._login_required()
+        b = self._page_browser(auth, request.match_info["b"])
+        await self._check_csrf(request, auth[2], "open", b.id)
+        if not b.viewer:
+            raise Problem("not_found", "this browser was created without vnc")
+        await b.viewer.start()
+        _, direct = self._vnc_urls(b, self._vnc_host(request))
+        return web.Response(status=303, headers={"Location": direct, **PAGE_HEADERS})
 
     async def admin_restart(self, request):
         auth = self._page_auth(request)
         if not auth:
             return self._login_required()
         b = self._page_browser(auth, request.match_info["b"])
-        form = await request.post()
-        supplied = str(form.get("csrf", ""))
-        if not hmac.compare_digest(supplied.encode(), self._csrf(auth[2], b.id).encode()):
-            raise Problem("forbidden", "missing or invalid CSRF token; reload /admin and try again")
+        await self._check_csrf(request, auth[2], "restart", b.id)
         log.info("browser %s: restart requested from /admin", b.id)
         await b.restart()
+        raise web.HTTPSeeOther("/admin")
+
+    async def admin_browser_delete_page(self, request):
+        """Confirmation page; nothing is deleted by a GET."""
+        auth = self._page_auth(request)
+        if not auth:
+            return self._login_required()
+        b = self._page_browser(auth, request.match_info["b"])
+        esc = html.escape
+        if b.ephemeral:
+            profile = "its profile"
+        else:
+            profile = f"the persistent profile <code>{esc(b.spec['profile'])}</code>"
+        url = f"/admin/browsers/{quote(b.id, safe='')}/delete"
+        return self._html([
+            "<h1>foxtrotd</h1>",
+            f"<p>Delete browser <code>{esc(b.id)}</code> of application {esc(b.app['name'])}?</p>",
+            f"<p>The browser is stopped and all of its data is deleted for good: {profile} "
+            "(cookies, logins, history), its downloads, its sideloaded add-ons and its log.</p>",
+            "<p>" + self._action(auth[2], "delete-browser", b.id, url, "yes, delete this browser")
+            + ' &middot; <a href="/admin">cancel</a></p>',
+        ])
+
+    async def admin_browser_delete(self, request):
+        auth = self._page_auth(request)
+        if not auth:
+            return self._login_required()
+        b = self._page_browser(auth, request.match_info["b"])
+        await self._check_csrf(request, auth[2], "delete-browser", b.id)
+        log.info("browser %s: delete requested from /admin", b.id)
+        await self.reg.destroy(b, wipe_profile=True)
+        raise web.HTTPSeeOther("/admin")
+
+    async def admin_app_create(self, request):
+        auth = self._page_auth(request)
+        if not auth:
+            return self._login_required()
+        if not auth[0]:
+            raise Problem("forbidden", "only the admin token can manage applications")
+        form = await self._check_csrf(request, auth[2], "create-app", "")
+        name = str(form.get("name", "")).strip()
+        app_token = self.store.create_app(name)
+        app = self.store.apps[name]
+        log.info("app %s: created from /admin", name)
+        esc = html.escape
+        return self._html([
+            "<h1>foxtrotd</h1>",
+            f"<p>Application <code>{esc(name)}</code> was created.</p>",
+            "<p>Application token (shown only this once, copy it now): "
+            f"<code>{esc(app_token)}</code></p>",
+            f"<p>VNC password (also shown on /admin): <code>{esc(app['vncPassword'])}</code></p>",
+            '<p><a href="/admin">Back</a></p>',
+        ], status=201)
+
+    async def admin_app_delete_page(self, request):
+        """Confirmation page; nothing is deleted by a GET."""
+        auth = self._page_auth(request)
+        if not auth:
+            return self._login_required()
+        app = self._page_app(auth, request.match_info["app"])
+        esc = html.escape
+        count = len(self.reg.list(app))
+        url = f"/admin/apps/{quote(app['name'], safe='')}/delete"
+        return self._html([
+            "<h1>foxtrotd</h1>",
+            f"<p>Delete application <code>{esc(app['name'])}</code>?</p>",
+            f"<p>Its {count} running browser(s) are stopped and deleted, and all of its stored data is "
+            "deleted for good: every persistent profile, every blob and every download. "
+            "Its token stops working.</p>",
+            "<p>" + self._action(auth[2], "delete-app", app["name"], url, "yes, delete this application")
+            + ' &middot; <a href="/admin">cancel</a></p>',
+        ])
+
+    async def admin_app_delete(self, request):
+        auth = self._page_auth(request)
+        if not auth:
+            return self._login_required()
+        app = self._page_app(auth, request.match_info["app"])
+        await self._check_csrf(request, auth[2], "delete-app", app["name"])
+        log.info("app %s: delete requested from /admin", app["name"])
+        await self.reg.destroy_app(app["name"])
+        self.store.delete_app(app["name"])
         raise web.HTTPSeeOther("/admin")
 
     async def admin_download(self, request):
@@ -310,7 +499,7 @@ class Api:
 
     async def admin_rotate_vnc(self, request):
         """Set (body {"password"}) or regenerate the application's VNC password.
-        Running browsers pick it up the next time they start."""
+        Viewers check the password on every request, so the change applies at once."""
         self._admin(request)
         body = await _body(request)
         return _json({"vncPassword": self.store.set_vnc_password(request.match_info["app"], body.get("password"))})
@@ -575,14 +764,17 @@ class Api:
 def build_app(cfg) -> web.Application:
     store = Store(cfg)
     reg = Registry(cfg, store)
-    api = Api(cfg, store, reg)
+    logs = LogBuffer()
+    api = Api(cfg, store, reg, logs)
     app = web.Application(middlewares=[errors], client_max_size=cfg.max_message * 2)
 
     async def on_startup(_app):
+        logging.getLogger().addHandler(logs)
         reg.start()
 
     async def on_cleanup(_app):
         await reg.shutdown()
+        logging.getLogger().removeHandler(logs)
 
     async def healthz(_request):
         return _json({"ok": True, "version": __version__, "protocol": PROTOCOL})
@@ -596,7 +788,13 @@ def build_app(cfg) -> web.Application:
     r.add_get("/", api.root)
     r.add_get("/admin", api.admin_page)
     r.add_get("/admin/", api.admin_page)
+    r.add_post("/admin/apps", api.admin_app_create)
+    r.add_get("/admin/apps/{app}/delete", api.admin_app_delete_page)
+    r.add_post("/admin/apps/{app}/delete", api.admin_app_delete)
+    r.add_post("/admin/browsers/{b}/open", api.admin_open)
     r.add_post("/admin/browsers/{b}/restart", api.admin_restart)
+    r.add_get("/admin/browsers/{b}/delete", api.admin_browser_delete_page)
+    r.add_post("/admin/browsers/{b}/delete", api.admin_browser_delete)
     r.add_get("/admin/downloads/{b}/{name}", api.admin_download, allow_head=False)
 
     r.add_get("/v1/admin/apps", api.admin_list)
