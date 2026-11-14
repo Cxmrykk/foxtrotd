@@ -63,9 +63,8 @@ class Config:
     vnc_tls: bool = False
     vnc_cert: str = ""
     vnc_key: str = ""
-    vnc_idle_s: int = 300  # stop a viewer after this long without a connected viewer; 0 never stops it
-    x11vnc: str = ""  # path of the x11vnc binary; empty: found on PATH
-    novnc_www: str = "/usr/share/novnc"
+    xvnc: str = ""
+    kasm_www: str = "/usr/share/kasmvnc/www"
     max_message: int = 64 * 1024 * 1024
     event_buffer: int = 2000
     default_timeout_ms: int = 30000
@@ -101,12 +100,6 @@ class Config:
         if vnc_tls and not (vnc_cert and vnc_key):
             raise SystemExit("FOXTROTD_VNC_TLS needs FOXTROTD_VNC_CERT and FOXTROTD_VNC_KEY")
         try:
-            vnc_idle = int(_get(env, "FOXTROTD_VNC_IDLE_S", "300"))
-        except ValueError:
-            raise SystemExit("FOXTROTD_VNC_IDLE_S must be an integer number of seconds") from None
-        if vnc_idle < 0:
-            raise SystemExit("FOXTROTD_VNC_IDLE_S must be 0 (never stop) or a positive number of seconds")
-        try:
             download_ttl = int(_get(env, "FOXTROTD_DOWNLOAD_TTL_S", "3600"))
         except ValueError:
             raise SystemExit("FOXTROTD_DOWNLOAD_TTL_S must be an integer number of seconds") from None
@@ -133,9 +126,8 @@ class Config:
             vnc_tls=vnc_tls,
             vnc_cert=vnc_cert,
             vnc_key=vnc_key,
-            vnc_idle_s=vnc_idle,
-            x11vnc=_get(env, "FOXTROTD_X11VNC", ""),
-            novnc_www=_get(env, "FOXTROTD_NOVNC_WWW", "/usr/share/novnc"),
+            xvnc=_get(env, "FOXTROTD_XVNC", ""),
+            kasm_www=_get(env, "FOXTROTD_KASM_WWW", "/usr/share/kasmvnc/www"),
             event_buffer=int(_get(env, "FOXTROTD_EVENT_BUFFER", "2000")),
             download_ttl_s=download_ttl,
             browser_env=extra,
