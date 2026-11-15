@@ -1,7 +1,7 @@
 "use strict";
 
 // Manager-only commands and start-up.
-FT.agentState = { proxyListener: null, downloadListener: null };
+FT.agentState = { proxyListener: null };
 
 const dialogsCode = (accept) =>
   `const ok = ${accept ? "true" : "false"};` +
@@ -35,18 +35,6 @@ FT.handlers.set("agent.configure", async (m) => {
       { matches: ["<all_urls>"], allFrames: true, runAt: "document_start", world: "page", js: dialogsCode(m.dialogs === "accept") },
       { id: "agent:dialogs" }
     );
-  }
-
-  if (st.downloadListener) {
-    browser.downloads.onCreated.removeListener(st.downloadListener);
-    st.downloadListener = null;
-  }
-  if (m.downloads === "deny") {
-    st.downloadListener = (item) => {
-      browser.downloads.cancel(item.id).catch(() => {});
-      browser.downloads.erase({ id: item.id }).catch(() => {});
-    };
-    browser.downloads.onCreated.addListener(st.downloadListener);
   }
   return {};
 });

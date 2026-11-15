@@ -55,27 +55,18 @@ signed in.
 - Rotate or set an application's password with
   `POST /v1/admin/apps/{app}/vnc-password` (body `{}` to generate, or
   `{"password": "..."}`). Running browsers use the new password after a restart
-  (`POST /v1/browsers/{b}/restart`, or the Restart button on `/admin`).
+  (`POST /v1/browsers/{b}/restart`, or the restart link on `/admin`).
 - The links embed the login, so treat the `/admin` page like a password. Viewers
   use plain HTTP by default; set `FOXTROTD_VNC_TLS=1` with a certificate, or put
   a TLS-terminating reverse proxy in front.
 
-## Restarting and downloads on `/admin`
+## Restarting from `/admin`
 
-- Every browser row has a **Restart** button. It does the same as
-  `POST /v1/browsers/{b}/restart`: the browser processes are stopped and started
-  again. Open tabs are lost, the profile (also an ephemeral one) is kept, and the
-  VNC password is re-read. The form carries a CSRF token, so reload the page if a
-  restart is refused after the admin token changed.
-- Files a browser downloads are stored in a dedicated directory and listed in the
-  **Downloads** column with a link and the time they expire (UTC). The links use
-  the same login as the page. Finished files are deleted `FOXTROTD_DOWNLOAD_TTL_S`
-  seconds after they were written (default 3600; `0` keeps them until the browser
-  is removed). The same files are available to the app token at
-  `GET /v1/browsers/{b}/downloads` and `GET /v1/browsers/{b}/downloads/{name}`.
-- Downloads are always sent as attachments (`Content-Disposition: attachment`,
-  `nosniff`, `CSP: sandbox`) because they are untrusted web content.
-- Downloads can be turned off per browser with `"downloads": "deny"`.
+Every browser row has a **restart** link. It does the same as
+`POST /v1/browsers/{b}/restart`: the browser processes are stopped and started
+again. Open tabs are lost, the profile (also an ephemeral one) is kept, and the
+VNC password is re-read. The link carries a CSRF token, so reload the page if a
+restart is refused after the admin token changed.
 
 ## Configuration (`.env` / environment)
 
@@ -93,7 +84,6 @@ Copy `.env.example` to `.env`. Process environment variables override `.env`.
 | `FOXTROTD_VNC_HOST` | empty | host name used in `/admin` links (empty: the host you opened `/admin` with) |
 | `FOXTROTD_VNC_TLS` / `FOXTROTD_VNC_CERT` / `FOXTROTD_VNC_KEY` | off | serve viewers over HTTPS with this certificate and key |
 | `FOXTROTD_XVNC` / `FOXTROTD_KASM_WWW` | autodetected | KasmVNC server binary and web root |
-| `FOXTROTD_DOWNLOAD_TTL_S` | `3600` | seconds a finished download stays available before it is deleted (`0`: until the browser is removed) |
 | `FOXTROTD_BROWSER_ENV` | empty | extra `K=V,K=V` environment for LibreWolf |
 | `FOXTROTD_EVENT_BUFFER` | `2000` | events kept per browser for `?since=` |
 
@@ -122,7 +112,7 @@ it). Put `"asBlob": true` on a request to get `…B64` reply fields back as blob
 
 REST paths under `/v1/browsers/{b}`: `tabs`, `tabs/{t}`,
 `tabs/{t}/navigate|exec|screenshot|<page action>`, `cookies`, `contexts`,
-`scripts`, `modules`, `modules/{name}/call`, `input/{action}`, `downloads`,
+`scripts`, `modules`, `modules/{name}/call`, `input/{action}`,
 `capabilities`, `rpc`, `session`, `restart`.
 
 ## Development

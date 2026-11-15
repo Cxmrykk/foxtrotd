@@ -56,7 +56,6 @@ BASELINE_PREFS = {
     "permissions.default.geo": 2,
     "datareporting.policy.dataSubmissionPolicyBypassNotification": True,
     "browser.download.useDownloadDir": True,
-    "browser.download.folderList": 2,
     "browser.download.always_ask_before_handling_new_types": False,
     "browser.download.alwaysOpenPanel": False,
     "browser.download.manager.addToRecentDocs": False,
@@ -117,9 +116,8 @@ def proxy_prefs(proxy) -> dict:
     return out
 
 
-def build_prefs(spec: dict, downloads_dir: Path) -> dict:
+def build_prefs(spec: dict) -> dict:
     prefs = dict(BASELINE_PREFS)
-    prefs["browser.download.dir"] = str(downloads_dir)
     prefs.update(proxy_prefs(spec.get("proxy")))
     if spec.get("resistFingerprinting") is not None:
         prefs["privacy.resistFingerprinting"] = bool(spec["resistFingerprinting"])

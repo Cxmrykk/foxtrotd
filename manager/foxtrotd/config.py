@@ -68,7 +68,6 @@ class Config:
     max_message: int = 64 * 1024 * 1024
     event_buffer: int = 2000
     default_timeout_ms: int = 30000
-    download_ttl_s: int = 3600  # how long finished downloads stay available; 0 keeps them until the browser is removed
     browser_env: dict = field(default_factory=dict)
 
     @classmethod
@@ -99,12 +98,6 @@ class Config:
         vnc_key = _get(env, "FOXTROTD_VNC_KEY", "")
         if vnc_tls and not (vnc_cert and vnc_key):
             raise SystemExit("FOXTROTD_VNC_TLS needs FOXTROTD_VNC_CERT and FOXTROTD_VNC_KEY")
-        try:
-            download_ttl = int(_get(env, "FOXTROTD_DOWNLOAD_TTL_S", "3600"))
-        except ValueError:
-            raise SystemExit("FOXTROTD_DOWNLOAD_TTL_S must be an integer number of seconds") from None
-        if download_ttl < 0:
-            raise SystemExit("FOXTROTD_DOWNLOAD_TTL_S must be 0 (never expire) or a positive number of seconds")
         return cls(
             host=_get(env, "FOXTROTD_HOST", "0.0.0.0"),
             port=int(_get(env, "FOXTROTD_PORT", "8787")),
@@ -129,6 +122,5 @@ class Config:
             xvnc=_get(env, "FOXTROTD_XVNC", ""),
             kasm_www=_get(env, "FOXTROTD_KASM_WWW", "/usr/share/kasmvnc/www"),
             event_buffer=int(_get(env, "FOXTROTD_EVENT_BUFFER", "2000")),
-            download_ttl_s=download_ttl,
             browser_env=extra,
         )

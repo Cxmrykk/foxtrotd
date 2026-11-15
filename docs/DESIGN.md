@@ -8,7 +8,7 @@ Foxtrot (`foxtrotd`) is a multi-tenant manager for remote, headful LibreWolf bro
 
 Each running browser instance is composed of four cooperating layers:
 
-1. **Manager (`manager/foxtrotd/`)**: A Python `aiohttp` daemon that manages tenant apps, quotas, persistent profiles, binary blobs, browser process supervision, X11 trusted input, and client HTTP/WebSocket sessions. It also serves the `/admin` page that links to each browser's VNC viewer, restarts browsers and serves their temporary downloads.
+1. **Manager (`manager/foxtrotd/`)**: A Python `aiohttp` daemon that manages tenant apps, quotas, persistent profiles, binary blobs, browser process supervision, X11 trusted input, and client HTTP/WebSocket sessions. It also serves the `/admin` page that links to each browser's VNC viewer and restarts browsers.
 2. **Display & Window Environment**: An isolated X server (`Xvfb`, or KasmVNC's `Xkasmvnc`/`Xvnc` when a viewer is requested) paired with `openbox` (configured via `docker/openbox-rc.xml` to maximize normal windows without decorations) and a `dbus-run-session` wrapping `librewolf`.
 3. **Native Messaging Host (`native-host/foxtrotd_host.py`)**: A lightweight Python stdio-to-Unix-socket bridge spawned by LibreWolf when the WebExtension calls `browser.runtime.connectNative("foxtrotd_host")`.
 4. **WebExtension Agent (`addon/`)**: A persistent Manifest V2 extension (`background.html` + `content/content.js`) that reflects `browser.*` APIs, executes commands across the background page and frame content scripts, and streams browser events back to the manager.
@@ -17,7 +17,7 @@ Each running browser instance is composed of four cooperating layers:
 flowchart TD
     Clients["HTTP / WebSocket Clients"]
     Viewers["Web browsers (VNC viewers)"]
-    Manager["<b>Manager (Python / aiohttp)</b><br/>- Auth, tenants, quotas, blobs<br/>- Browser process group supervision<br/>- Per-tab page.* lock & event buffer<br/>- Trusted X11 input (xdotool)<br/>- /admin page (restart, downloads)"]
+    Manager["<b>Manager (Python / aiohttp)</b><br/>- Auth, tenants, quotas, blobs<br/>- Browser process group supervision<br/>- Per-tab page.* lock & event buffer<br/>- Trusted X11 input (xdotool)<br/>- /admin page (restart)"]
     NativeHost["<b>Native Messaging Host</b><br/>(4-byte len + JSON stdio)"]
     Display["<b>Xvfb / Xkasmvnc</b><br/>+ openbox"]
     Browser["<b>LibreWolf + Agent WebExtension</b><br/>- Background scripts (core, frames,<br/>ext, exec, modules, convenience)<br/>- Content scripts (every frame,<br/>document_start)"]
@@ -50,7 +50,6 @@ Everything required on disk before launching a browser is prepared by `manager/f
   - `apps/<app>/blobs/<id>` & `<id>.json`: Binary blob payloads and metadata (`id`, `size`, `mime`, `created`).
   - `apps/<app>/browsers/<bid>/`: Per-browser working tree (`0700`), containing:
     - `home/`: Browser `$HOME`, `.librewolf/`, and `.mozilla/`. With a VNC viewer it also holds `.kasmpasswd` (`0600`, the viewer's basic-auth file, rewritten on every start) and an empty `.vnc/`.
-    - `downloads/`: The browser's dedicated download directory (`0700`), kept outside `$HOME`. LibreWolf saves downloads here (`browser.download.dir`), and the manager lists, serves and expires them (section 5, "Downloads"). It is removed together with the browser.
     - `profile/`: Ephemeral profile directory when no persistent `profile` is specified.
     - `ext/`: Sideloaded client XPI files (`0.xpi`, `1.xpi`, ...).
     - `browser.log`: Combined stdout/stderr of Xvfb/Xkasmvnc, openbox, and LibreWolf.
@@ -63,7 +62,7 @@ Everything required on disk before launching a browser is prepared by `manager/f
 
 `provision.build_prefs()` composes preferences in strict precedence order:
 
-1. **`BASELINE_PREFS`**: Preserves cookies/sessions across restarts (`privacy.sanitize.sanitizeOnShutdown: false`, `network.cookie.lifetimePolicy: 0`, `browser.startup.page: 3`), suppresses first-run/prompt dialogs, configures downloads to `browser.download.dir` (set to the browser's `downloads/` directory), enables software rendering (`gfx.webrender.software`, `layers.acceleration.disabled`), enables container tabs (`privacy.userContext.enabled`), and enables sideloaded extensions (`extensions.enabledScopes: 5`, `extensions.startupScanScopes: 1`).
+1. **`BASELINE_PREFS`**: Preserves cookies/sessions across restarts (`privacy.sanitize.sanitizeOnShutdown: false`, `network.cookie.lifetimePolicy: 0`, `browser.startup.page: 3`), suppresses first-run/prompt dialogs (including download prompts and the download panel), enables software rendering (`gfx.webrender.software`, `layers.acceleration.disabled`), enables container tabs (`privacy.userContext.enabled`), and enables sideloaded extensions (`extensions.enabledScopes: 5`, `extensions.startupScanScopes: 1`).
 2. **Browser spec options**: `proxy` settings (`http`, `socks4`, `socks5` with `socks_remote_dns: true`, and `bypass` list) and optional `resistFingerprinting`.
 3. **Client `prefs`**: Validated against `FORBIDDEN_PREFIXES` and `FORBIDDEN_EXACT` (returns `403 forbidden` on restricted keys).
 4. **`ENFORCED_PREFS`**: Applied last so neither baseline nor client overrides can re-enable remote debugging or signature/auto-disable restrictions (`xpinstall.signatures.required: false`, `extensions.autoDisableScopes: 0`, `devtools.debugger.remote-enabled: false`, `devtools.chrome.enabled: false`, `devtools.debugger.prompt-connection: true`, `remote.active-protocols: 0`).
@@ -83,7 +82,7 @@ Because LibreWolf enforces its own defaults via AutoConfig, `provision.write_pre
 
 - **Isolation modes (`ISOLATION`)**:
   - `shared` (default): `docker/entrypoint.sh` drops root privileges via `setpriv` and runs the manager and all browsers as the `foxtrotd` user.
-  - `uid`: Requires starting as `root`. The entrypoint populates `/etc/passwd` and `/etc/group` entries (`ft<uid>`) for the UID pool (`FOXTROTD_UID_BASE`..`+FOXTROTD_UID_COUNT`, default `20000`..`20063`). Each browser allocates a free UID, `chown_tree` transfers ownership of `b.dir` (which includes `downloads/`), `b.profile`, and `b.run`, and child processes spawn under that UID/GID.
+  - `uid`: Requires starting as `root`. The entrypoint populates `/etc/passwd` and `/etc/group` entries (`ft<uid>`) for the UID pool (`FOXTROTD_UID_BASE`..`+FOXTROTD_UID_COUNT`, default `20000`..`20063`). Each browser allocates a free UID, `chown_tree` transfers ownership of `b.dir`, `b.profile`, and `b.run`, and child processes spawn under that UID/GID.
 - **Process group supervision**: The X server (`Xvfb`, or `Xkasmvnc`/`Xvnc` with a viewer) is launched with `-displayfd` and `process_group=0`, making its PID the process group leader (`pgid`). `openbox` and `dbus-run-session -- librewolf --no-remote --new-instance -profile <profile>` join the same `pgid`. Stopping a browser signals the entire process group (`SIGTERM` with 5s grace, then `SIGKILL` with 2s grace).
 
 ---
@@ -146,15 +145,6 @@ A browser created with `vnc` runs `Xkasmvnc`/`Xvnc` (KasmVNC) instead of `Xvfb`.
 - **Transport**: Plain HTTP by default. `FOXTROTD_VNC_TLS` adds `-sslOnly -cert -key` (the files must be readable by the browser's user). A TLS-terminating reverse proxy is the alternative.
 - **Discovery**: The `/admin` page (section 9) lists every viewer with a link that carries the login.
 
-### Downloads
-
-Files that LibreWolf downloads are saved to the browser's dedicated `downloads/` directory (section 2) and are offered temporarily.
-
-- **Visibility**: `Browser.list_downloads()` returns finished regular files only. Files ending in `.part` (Firefox's in-progress files), symlinks, other non-regular files, names that cannot be encoded as UTF-8 and expired files are skipped. Each entry has `name`, `size`, `modified` and, when a TTL is configured, `expires`.
-- **Expiry**: `FOXTROTD_DOWNLOAD_TTL_S` (default `3600`; `0` disables expiry) is measured from the file's `st_ctime`, not its `st_mtime`. Firefox can stamp a download with the server's `Last-Modified`, which would make a fresh file look old, while the rename of the finished `.part` file always updates the ctime. Expired files are hidden immediately and `Registry._reap` (every 5 seconds) calls `Browser.purge_downloads()` for each browser in an executor to delete them, including stale `.part` files. Removing a browser removes its whole directory.
-- **Access**: The same files are reachable through `GET /v1/browsers/{b}/downloads[/{name}]` (app token) and the links on `/admin` (`GET /admin/downloads/{b}/{name}`, admin or app token). `"downloads": "deny"` at browser creation cancels downloads in the add-on instead.
-- **Safe handling**: See section 8. All file access uses `O_NOFOLLOW` relative to a directory file descriptor, and responses are forced to be attachments.
-
 ### Browser State Machine
 
 ```
@@ -167,10 +157,10 @@ create() ──► starting ──(hello + _after_hello ok)──► ready
 ```
 
 - When the agent connects (or reconnects), it sends `hello` containing browser info, loaded modules, and `FT.reflect()` output (all callable `browser.*` methods and subscribable events up to depth 4).
-- `_after_hello()` pushes `agent.configure` (proxy credentials, dialog override script, download deny listener) and any startup `modules` before transitioning state to `ready`.
+- `_after_hello()` pushes `agent.configure` (proxy credentials, dialog override script) and any startup `modules` before transitioning state to `ready`.
 - Crash supervision retries with exponential backoff `min(0.5 * 2^(failures - 1), 8)` seconds; 5 failures inside a 60-second window moves the browser to `crashed`.
-- `Browser.restart()` (used by `POST /v1/browsers/{b}/restart` and the Restart button on `/admin`) runs `stop()` then `start()` under a per-browser lock, so repeated clicks cannot interleave two stop/start sequences. It also revives `stopped` and `crashed` browsers. The profile and the download directory survive a restart.
-- A background reaper checks every 5 seconds. It stops browsers with no active WebSocket sessions whose `last_activity` exceeds `idleTimeoutS`, and deletes expired downloads.
+- `Browser.restart()` (used by `POST /v1/browsers/{b}/restart` and the restart link on `/admin`) runs `stop()` then `start()` under a per-browser lock, so repeated clicks cannot interleave two stop/start sequences. It also revives `stopped` and `crashed` browsers. The profile survives a restart.
+- A background reaper checks every 5 seconds. It stops browsers with no active WebSocket sessions whose `last_activity` exceeds `idleTimeoutS`.
 
 ### Ordering, Timeouts & Sessions
 
@@ -242,13 +232,8 @@ Synthetic DOM events (`page.click`, `page.type`) set `event.isTrusted === false`
 ## 8. Security & Isolation Model
 
 - **Authentication**: Admin routes (`/v1/admin/*`) validate against `FOXTROTD_ADMIN_TOKEN` via `hmac.compare_digest`. Tenant routes validate app bearer tokens against SHA-256 hashes in `apps.json`. The `/admin` pages accept either token, as a Basic-auth password or a Bearer token, and show or act on only what that token may see.
-- **Tenant scoping**: Browsers, profiles, and blobs are strictly scoped to the authenticated app; cross-app lookups return `404 not_found`. An app token on `/admin` lists only that app's browsers and can only restart them or fetch their downloads.
-- **`/admin` forms (CSRF)**: Browsers resend cached Basic credentials on cross-site requests, so the Restart form (`POST /admin/browsers/{b}/restart`) carries a stateless CSRF token: `HMAC-SHA256(admin token, "restart:<browser id>:<login token>")`. It is bound to the browser and to the login that rendered the page, and it is checked with `hmac.compare_digest`. A missing or wrong token answers `403 forbidden`. `GET` requests never change state.
-- **Downloads are untrusted content**: Download files come from arbitrary web pages and are served from the same origin as `/admin`, which displays VNC passwords. To keep a downloaded HTML or SVG file from running script there:
-  - Every download response is `Content-Type: application/octet-stream` with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox` and `Cache-Control: no-store`.
-  - Files are streamed from an open file descriptor; `Range` and `HEAD` are intentionally not supported.
-  - In `ISOLATION=uid` mode the browser owns its directory while the manager runs as root. The manager therefore opens `downloads/` with `O_DIRECTORY | O_NOFOLLOW`, then opens, stats and deletes entries relative to that descriptor with `O_NOFOLLOW`. Symlinks, FIFOs and other special files are ignored or refused (`O_NONBLOCK` keeps a planted FIFO from blocking the manager), so a browser cannot make the manager serve or delete files elsewhere.
-  - Only the TTL bounds disk use; there is no per-browser size cap.
+- **Tenant scoping**: Browsers, profiles, and blobs are strictly scoped to the authenticated app; cross-app lookups return `404 not_found`. An app token on `/admin` lists only that app's browsers and can only restart them.
+- **`/admin` restart link (CSRF)**: Browsers resend cached Basic credentials on cross-site requests, so the restart link and form (`GET`/`POST /admin/browsers/{b}/restart`) carry a stateless CSRF token: `HMAC-SHA256(admin token, "restart:<browser id>:<login token>")`. It is bound to the browser and to the login that rendered the page, and it is checked with `hmac.compare_digest`. A missing or wrong token answers `403 forbidden`. `HEAD` requests are not routed to the restart handler.
 - **VNC passwords**:
   - Viewers always require basic auth on their web port. Passwords are 6-64 printable ASCII characters without spaces, validated by `check_vnc_password`.
   - Application VNC passwords are stored in plaintext in `apps.json` (`0600`) because the manager must hand them to `kasmvncpasswd` on every start and show them on `/admin`. Treat the data volume accordingly.
@@ -258,16 +243,14 @@ Synthetic DOM events (`page.click`, `page.type`) set `event.isTrusted === false`
 - **Path traversal & input validation**:
   - App and profile names must match `^[a-z0-9][a-z0-9_-]{0,62}$`.
   - Blob IDs must match `^[0-9a-f]{32}$`.
-  - Download names must equal their own basename, not be `.`/`..`, contain no NUL and not end in `.part`; the file is then opened with `O_NOFOLLOW` relative to the `downloads/` descriptor and must be a regular, unexpired file.
   - Extension gecko IDs are validated against `GECKO_ID_RE` and cannot collide with `agent@foxtrotd`.
 - **Privilege boundaries**:
   - Reserved envelope prefixes (`agent.*`, `session.*`, `hello.*`, `chunk.*`) are rejected with `403 forbidden` from client RPC/WebSocket paths.
   - Debugging and security prefs (`devtools.debugger.*`, `remote.*`, `marionette.*`, `devtools.chrome.enabled`, `xpinstall.signatures.required`, `extensions.autoDisableScopes`) cannot be modified by clients.
-  - Unix socket (`0600`), `Xauthority` (`0600`), `.kasmpasswd` (`0600`), and per-browser directories including `downloads/` (`0700`) prevent cross-UID eavesdropping in `ISOLATION=uid` mode.
+  - Unix socket (`0600`), `Xauthority` (`0600`), `.kasmpasswd` (`0600`), and per-browser directories (`0700`) prevent cross-UID eavesdropping in `ISOLATION=uid` mode.
 - **Proxy auth & unattended policies (`agent.configure`)**:
   - `proxyAuth` installs a blocking `webRequest.onAuthRequired` listener for `isProxy` challenges and tracks `requestId` in a 60s `seen` set, cancelling repeated attempts so invalid proxy credentials fail instead of hanging on a native auth prompt.
   - `dialogs: "accept"|"dismiss"` injects a page-world `document_start` script stubbing `alert`/`confirm`/`prompt`.
-  - `downloads: "deny"` cancels and erases new downloads via `downloads.onCreated`.
 
 ---
 
@@ -279,11 +262,10 @@ The manager exposes all functionality over port `8787` (configurable via `FOXTRO
 2. **Synchronous RPC (`POST /v1/browsers/{b}/rpc`)**: Executes a single non-blocking envelope and returns the full reply envelope.
 3. **REST Convenience Routes (`/v1/browsers/{b}/...`)**: Maps standard REST verbs/paths onto envelopes (`allow_blocking=false`) and unwraps protocol metadata (`v`, `type`, `id`), returning binary image bytes directly on `GET /tabs/{t}/screenshot`.
 
-The same port serves a human-facing page and its two actions:
+The same port serves a human-facing page and its restart action:
 
-- **`GET /admin`** (and `GET /`, which redirects to it) answers `401` with a Basic-auth challenge until a token is supplied as the password. It then renders plain server-side HTML, with no JavaScript: one section per visible app (all apps for the admin token, one for an app token) with the app's VNC login and a table of its browsers (state, profile, screen, viewer link, downloads, and a Restart button). The viewer host is `FOXTROTD_VNC_HOST` or the host of the request. `Api._page_auth` resolves the login to `(is_admin, app, token)` and `Api._page_browser` scopes a browser id to what that login may see.
-- **`POST /admin/browsers/{b}/restart`** checks the CSRF token, restarts the browser with `Browser.restart()` and answers `303` back to `/admin`.
-- **`GET /admin/downloads/{b}/{name}`** streams one finished download to the page's login using the same code path as `GET /v1/browsers/{b}/downloads/{name}` (`Api._send_download`).
+- **`GET /admin`** (and `GET /`, which redirects to it) answers `401` with a Basic-auth challenge until a token is supplied as the password. It then renders plain server-side HTML, with no JavaScript: one section per visible app (all apps for the admin token, one for an app token) with the app's VNC login and a table of its browsers (state, profile, screen, viewer link, and a restart link). The viewer host is `FOXTROTD_VNC_HOST` or the host of the request. `Api._page_auth` resolves the login to `(is_admin, app, token)` and `Api._page_browser` scopes a browser id to what that login may see.
+- **`GET|POST /admin/browsers/{b}/restart`** checks the CSRF token, restarts the browser with `Browser.restart()` and answers `303` back to `/admin`.
 
 Protocol errors (`Problem` in `manager/foxtrotd/errors.py`) map uniformly to HTTP status codes for REST/RPC calls and to `{ "type": "error", "error": "...", "detail": "..." }` envelopes over WebSocket.
 

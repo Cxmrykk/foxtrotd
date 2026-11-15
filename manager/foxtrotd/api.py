@@ -9,9 +9,6 @@ import hmac
 import html
 import json
 import logging
-import os
-import re
-import time
 from urllib.parse import quote
 
 import aiohttp
@@ -30,21 +27,6 @@ ENVELOPE_KEYS = ("v", "type", "id")
 
 def _json(data, status=200):
     return web.json_response(data, status=status)
-
-
-def _attachment(name: str) -> str:
-    """Content-Disposition value that forces a download and survives odd file names."""
-    fallback = re.sub(r"[^A-Za-z0-9._-]", "_", name) or "download"
-    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(name, safe='')}"
-
-
-def _size(n: int) -> str:
-    value = float(n)
-    for unit in ("B", "KB", "MB"):
-        if value < 1024:
-            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
-        value /= 1024
-    return f"{value:.1f} GB"
 
 
 @web.middleware
@@ -197,7 +179,6 @@ class Api:
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"  # IPv6 literal
         esc = html.escape
-        ttl = self.cfg.download_ttl_s
 
         scope = "all applications" if is_admin else "application " + esc(apps[0]["name"])
         parts = [
@@ -206,9 +187,6 @@ class Api:
             "<h1>foxtrotd</h1>",
             f'<p>Showing {scope}. <a href="/admin">Refresh</a></p>',
         ]
-        if ttl:
-            parts.append(f"<p>Downloaded files are kept for {ttl // 60 if ttl >= 60 else ttl} "
-                         f"{'minutes' if ttl >= 60 else 'seconds'} and then deleted.</p>")
         if not apps:
             parts.append("<p>No applications.</p>")
         for a in apps:
@@ -222,7 +200,7 @@ class Api:
                 continue
             parts.append('<table border="1" cellpadding="4" cellspacing="0">')
             parts.append("<tr><th>Browser</th><th>State</th><th>Profile</th><th>Screen</th>"
-                         "<th>VNC</th><th>Downloads</th><th>Actions</th></tr>")
+                         "<th>VNC</th><th>Actions</th></tr>")
             for b in browsers:
                 info = b.info()
                 vnc = info.get("vnc")
@@ -238,24 +216,11 @@ class Api:
                 profile = esc(info["profile"]) if info["profile"] else "(ephemeral)"
                 size = f"{info['screen']['width']}x{info['screen']['height']}"
 
-                files = b.list_downloads()
-                if files:
-                    items = []
-                    for f in files:
-                        href = f"/admin/downloads/{quote(b.id, safe='')}/{quote(f['name'], safe='')}"
-                        note = _size(f["size"])
-                        if "expires" in f:
-                            note += ", expires " + time.strftime("%H:%M:%S", time.gmtime(f["expires"])) + " UTC"
-                        items.append(f'<li><a href="{esc(href)}">{esc(f["name"])}</a> ({esc(note)})</li>')
-                    downloads = "<ul>" + "".join(items) + "</ul>"
-                else:
-                    downloads = "none"
-
                 restart_href = f"/admin/browsers/{quote(b.id, safe='')}/restart?csrf={self._csrf(token, b.id)}"
                 actions.append(f'<a href="{esc(restart_href)}">restart</a>')
                 parts.append(
                     f"<tr><td><code>{esc(info['id'])}</code></td><td>{esc(info['state'])}</td>"
-                    f"<td>{profile}</td><td>{size}</td><td>{cell}</td><td>{downloads}</td>"
+                    f"<td>{profile}</td><td>{size}</td><td>{cell}</td>"
                     f"<td>{' &middot; '.join(actions)}</td></tr>")
             parts.append("</table>")
         parts.append("</body></html>")
@@ -282,13 +247,6 @@ class Api:
         log.info("browser %s: restart requested from /admin", b.id)
         await b.restart()
         raise web.HTTPSeeOther("/admin")
-
-    async def admin_download(self, request):
-        auth = self._page_auth(request)
-        if not auth:
-            return self._login_required()
-        b = self._page_browser(auth, request.match_info["b"])
-        return await self._send_download(request, b, request.match_info["name"])
 
     # ---- admin ----------------------------------------------------------------
 
@@ -339,7 +297,7 @@ class Api:
         return _json({"browser": self._browser(request).info()})
 
     async def browser_delete(self, request):
-        """Stop the browser and wipe it completely: working directory, downloads, run files
+        """Stop the browser and wipe it completely: working directory, run files
         and, when it used one, its persistent profile."""
         await self.reg.destroy(self._browser(request), wipe_profile=True)
         return _json({})
@@ -505,41 +463,6 @@ class Api:
     async def input_action(self, request):
         return _json(await self._run(request, f"input.{request.match_info['action']}", await _body(request)))
 
-    # ---- downloads ------------------------------------------------------------
-
-    async def _send_download(self, request, b, name: str):
-        """Stream one finished download. Files are untrusted web content and are served from the
-        same origin as /admin, so they are always attachments, never sniffed and sandboxed."""
-        fd, st = b.open_download(name)
-        try:
-            resp = web.StreamResponse(headers={
-                "Content-Type": "application/octet-stream",
-                "Content-Length": str(st.st_size),
-                "Content-Disposition": _attachment(name),
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": "sandbox",
-                "Cache-Control": "no-store",
-            })
-            await resp.prepare(request)
-            loop = asyncio.get_running_loop()
-            left = st.st_size
-            while left > 0:
-                chunk = await loop.run_in_executor(None, os.read, fd, min(left, 1 << 20))
-                if not chunk:
-                    break
-                left -= len(chunk)
-                await resp.write(chunk)
-            await resp.write_eof()
-            return resp
-        finally:
-            os.close(fd)
-
-    async def downloads_list(self, request):
-        return _json({"downloads": self._browser(request).list_downloads()})
-
-    async def download_get(self, request):
-        return await self._send_download(request, self._browser(request), request.match_info["name"])
-
     # ---- profiles -------------------------------------------------------------
 
     async def profiles_list(self, request):
@@ -612,7 +535,6 @@ def build_app(cfg) -> web.Application:
     # routed here, or a HEAD request would restart the browser.
     r.add_get("/admin/browsers/{b}/restart", api.admin_restart, allow_head=False)
     r.add_post("/admin/browsers/{b}/restart", api.admin_restart)
-    r.add_get("/admin/downloads/{b}/{name}", api.admin_download, allow_head=False)
 
     r.add_get("/v1/admin/apps", api.admin_list)
     r.add_post("/v1/admin/apps", api.admin_create)
@@ -654,9 +576,6 @@ def build_app(cfg) -> web.Application:
     r.add_post("/v1/browsers/{b}/modules/{name}/call", api.module_call)
 
     r.add_post("/v1/browsers/{b}/input/{action}", api.input_action)
-
-    r.add_get("/v1/browsers/{b}/downloads", api.downloads_list)
-    r.add_get("/v1/browsers/{b}/downloads/{name}", api.download_get, allow_head=False)
 
     r.add_get("/v1/profiles", api.profiles_list)
     r.add_post("/v1/profiles", api.profiles_create)

@@ -10,7 +10,6 @@ import re
 import secrets
 import shutil
 import signal
-import stat
 import subprocess
 import time
 import uuid
@@ -28,7 +27,7 @@ LINE_LIMIT = 256 * 1024 * 1024
 MAX_TIMEOUT_MS = 10 * 60 * 1000
 INTERNAL_PREFIXES = ("agent", "session", "hello", "chunk")
 CREATE_KEYS = {"profile", "screen", "proxy", "prefs", "extensions", "modules",
-               "resistFingerprinting", "dialogs", "downloads", "idleTimeoutS", "vnc"}
+               "resistFingerprinting", "dialogs", "idleTimeoutS", "vnc"}
 # KasmVNC also opens a native RFB port. It sits this far above the web port and
 # is not published by docker-compose. It has no RFB-level authentication (the
 # web client cannot answer a VncAuth challenge), so it must never be published:
@@ -198,9 +197,6 @@ class Browser:
         self.spec = spec
         self.dir = self.store.app_dir(app["name"]) / "browsers" / bid
         self.home = self.dir / "home"
-        # Dedicated download directory, outside $HOME. Finished files are served from /admin
-        # and the REST API, and are deleted after FOXTROTD_DOWNLOAD_TTL_S seconds.
-        self.downloads = self.dir / "downloads"
         self.ephemeral = spec["profile"] is None
         self.profile = self.dir / "profile" if self.ephemeral else self.store.profile_dir(app["name"], spec["profile"])
         self.run = Path(self.cfg.run_dir) / bid
@@ -270,101 +266,6 @@ class Browser:
     def touch(self):
         self.last_activity = time.monotonic()
 
-    # ---- downloads ------------------------------------------------------------
-    # The browser may run under another uid and controls this directory, so nothing
-    # here follows symlinks: the directory is opened with O_NOFOLLOW and every entry is
-    # handled relative to that file descriptor.
-    #
-    # Age is measured from st_ctime, not st_mtime: Firefox can stamp a download with the
-    # server's Last-Modified time, which would make a fresh file look expired, while the
-    # rename of the finished .part file always updates ctime.
-
-    def _downloads_fd(self):
-        try:
-            return os.open(self.downloads, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except OSError:
-            return None
-
-    def list_downloads(self) -> list:
-        """Finished, unexpired downloads: [{name, size, modified, expires?}]."""
-        dfd = self._downloads_fd()
-        if dfd is None:
-            return []
-        ttl = self.cfg.download_ttl_s
-        now = time.time()
-        out = []
-        try:
-            for name in sorted(os.listdir(dfd)):
-                if name.endswith(".part"):
-                    continue  # still being written
-                try:
-                    name.encode("utf-8")
-                except UnicodeEncodeError:
-                    continue  # a name that cannot go into a URL or JSON
-                try:
-                    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
-                except OSError:
-                    continue
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-                if ttl and now - st.st_ctime > ttl:
-                    continue
-                item = {"name": name, "size": st.st_size, "modified": st.st_mtime}
-                if ttl:
-                    item["expires"] = st.st_ctime + ttl
-                out.append(item)
-        finally:
-            os.close(dfd)
-        return out
-
-    def open_download(self, name):
-        """Open a finished, unexpired download. Returns (fd, stat_result); the caller closes fd."""
-        def missing():
-            return Problem("not_found", "no such download")
-
-        if (not isinstance(name, str) or name in ("", ".", "..") or name != Path(name).name
-                or name.endswith(".part") or "\x00" in name):
-            raise missing()
-        dfd = self._downloads_fd()
-        if dfd is None:
-            raise missing()
-        try:
-            # O_NONBLOCK: a FIFO planted by the browser must not hang the manager.
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
-        except (OSError, ValueError):
-            raise missing() from None
-        finally:
-            os.close(dfd)
-        try:
-            st = os.fstat(fd)
-            ttl = self.cfg.download_ttl_s
-            if not stat.S_ISREG(st.st_mode) or (ttl and time.time() - st.st_ctime > ttl):
-                raise missing()
-        except BaseException:
-            os.close(fd)
-            raise
-        return fd, st
-
-    def purge_downloads(self):
-        """Delete downloads (and stale .part files) older than the TTL. Blocking; run in an executor."""
-        ttl = self.cfg.download_ttl_s
-        if not ttl:
-            return
-        dfd = self._downloads_fd()
-        if dfd is None:
-            return
-        now = time.time()
-        try:
-            for name in os.listdir(dfd):
-                try:
-                    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
-                    if not stat.S_ISDIR(st.st_mode) and now - st.st_ctime > ttl:
-                        os.unlink(name, dir_fd=dfd)
-                except OSError:
-                    continue
-        finally:
-            os.close(dfd)
-
     # ---- events ---------------------------------------------------------------
 
     def _publish(self, msg: dict):
@@ -412,7 +313,6 @@ class Browser:
             configure = {
                 "type": "agent.configure",
                 "dialogs": self.spec["dialogs"],
-                "downloads": self.spec["downloads"],
                 "proxyAuth": {"username": proxy["username"], "password": proxy.get("password", "")}
                 if proxy.get("username") else None,
             }
@@ -453,16 +353,16 @@ class Browser:
         os.chmod(path, 0o600)
 
     def _provision(self):
-        for d in (self.dir, self.home, self.downloads, self.profile, self.run):
+        for d in (self.dir, self.home, self.profile, self.run):
             d.mkdir(parents=True, exist_ok=True)
-        for d in (self.dir, self.profile, self.run, self.downloads):
+        for d in (self.dir, self.profile, self.run):
             os.chmod(d, 0o700)
         provision.clean_locks(self.profile)
         provision.install_xpi(self.profile, self.cfg.addon_xpi, self.cfg.addon_id)
         for gecko_id, path in self.spec["extensions"]:
             provision.install_xpi(self.profile, path, gecko_id)
         provision.force_rescan(self.profile)
-        provision.write_prefs(self.profile, self.home, provision.build_prefs(self.spec, self.downloads))
+        provision.write_prefs(self.profile, self.home, provision.build_prefs(self.spec))
         provision.write_native_manifest(self.home, self.cfg)
         provision.write_xauthority(self.xauth)
         if self.vnc_port:
@@ -618,8 +518,8 @@ class Browser:
 
     async def destroy(self, wipe_profile: bool = False):
         """Stop the browser and delete everything it left on disk: the working tree (home,
-        downloads, ephemeral profile, extensions, log) and the run directory (socket,
-        Xauthority). With wipe_profile, a persistent profile is deleted too."""
+        ephemeral profile, extensions, log) and the run directory (socket, Xauthority).
+        With wipe_profile, a persistent profile is deleted too."""
         async with self.lifecycle:
             await self.stop()
             await self.link.close()
@@ -731,7 +631,6 @@ class Registry:
                 await self.destroy(b)
 
     async def _reap(self):
-        loop = asyncio.get_running_loop()
         while True:
             await asyncio.sleep(5)
             now = time.monotonic()
@@ -743,9 +642,6 @@ class Registry:
                     log.info("browser %s: idle for %s s, stopping", b.id, idle)
                     with contextlib.suppress(Exception):
                         await b.stop()
-                if self.cfg.download_ttl_s:
-                    with contextlib.suppress(Exception):
-                        await loop.run_in_executor(None, b.purge_downloads)
 
     # ---- lookup ---------------------------------------------------------------
 
@@ -838,9 +734,6 @@ class Registry:
         dialogs = opts.get("dialogs", "native")
         if dialogs not in ("native", "accept", "dismiss"):
             raise Problem("bad_request", "dialogs must be native, accept or dismiss")
-        downloads = opts.get("downloads", "allow")
-        if downloads not in ("allow", "deny"):
-            raise Problem("bad_request", "downloads must be allow or deny")
         idle = opts.get("idleTimeoutS")
         if idle is not None and (isinstance(idle, bool) or not isinstance(idle, (int, float)) or idle < 0):
             raise Problem("bad_request", "idleTimeoutS must be a non-negative number")
@@ -864,7 +757,6 @@ class Registry:
             "modules": modules,
             "resistFingerprinting": rfp,
             "dialogs": dialogs,
-            "downloads": downloads,
             "idleTimeoutS": idle,
         }
         return spec, sources, vnc

@@ -33,11 +33,11 @@ def test_forbidden_client_prefs(name):
     assert e.value.code == "forbidden"
 
 
-def test_build_prefs_layers(tmp_path):
+def test_build_prefs_layers():
     spec = {"proxy": {"type": "socks5", "host": "10.0.0.1", "port": 1080},
             "resistFingerprinting": False,
             "prefs": {"browser.startup.homepage": "https://example.org"}}
-    prefs = provision.build_prefs(spec, tmp_path)
+    prefs = provision.build_prefs(spec)
     assert prefs["browser.startup.homepage"] == "https://example.org"  # client beats baseline
     assert prefs["network.proxy.socks_port"] == 1080
     assert prefs["privacy.resistFingerprinting"] is False

@@ -32,8 +32,6 @@
     "declarativeNetRequest",
     "declarativeNetRequestFeedback",
     "dns",
-    "downloads",
-    "downloads.open",
     "find",
     "geolocation",
     "history",
