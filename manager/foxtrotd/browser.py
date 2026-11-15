@@ -52,6 +52,37 @@ def _read_display(fd: int) -> str:
         os.close(fd)
 
 
+def _unlock_tree(path: Path):
+    """Make every directory below `path` (and `path` itself) accessible, so it can be deleted.
+    Symlinks are never followed."""
+    with contextlib.suppress(OSError):
+        os.chmod(path, 0o700)
+    for root, dirs, _files in os.walk(path):
+        for name in dirs:
+            full = os.path.join(root, name)
+            if not os.path.islink(full):
+                with contextlib.suppress(OSError):
+                    os.chmod(full, 0o700)
+
+
+def wipe_tree(path) -> bool:
+    """Remove a file or directory tree completely. Blocking; run in an executor.
+    Returns True when nothing is left. Symlinks are removed, never followed."""
+    path = Path(path)
+    if not os.path.lexists(path):
+        return True
+    if path.is_symlink() or not path.is_dir():
+        with contextlib.suppress(OSError):
+            path.unlink()
+        return not os.path.lexists(path)
+    shutil.rmtree(path, ignore_errors=True)
+    if os.path.lexists(path):
+        # The browser may have left read-only directories behind: open them up and try again.
+        _unlock_tree(path)
+        shutil.rmtree(path, ignore_errors=True)
+    return not os.path.lexists(path)
+
+
 class AgentLink:
     """Client of the native host's Unix socket; reconnects until closed."""
 
@@ -585,14 +616,23 @@ class Browser:
             await self.stop()
             self.start()
 
-    async def destroy(self):
-        await self.stop()
-        await self.link.close()
-        for task in list(self._bg):
-            task.cancel()
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, lambda: shutil.rmtree(self.dir, ignore_errors=True))
-        await loop.run_in_executor(None, lambda: shutil.rmtree(self.run, ignore_errors=True))
+    async def destroy(self, wipe_profile: bool = False):
+        """Stop the browser and delete everything it left on disk: the working tree (home,
+        downloads, ephemeral profile, extensions, log) and the run directory (socket,
+        Xauthority). With wipe_profile, a persistent profile is deleted too."""
+        async with self.lifecycle:
+            await self.stop()
+            await self.link.close()
+            for task in list(self._bg):
+                task.cancel()
+            paths = [self.dir, self.run]
+            if wipe_profile and not self.ephemeral:
+                paths.append(self.profile)
+            loop = asyncio.get_running_loop()
+            for path in paths:
+                clean = await loop.run_in_executor(None, wipe_tree, path)
+                if not clean:
+                    log.error("browser %s: could not remove everything under %s", self.id, path)
 
     # ---- commands -------------------------------------------------------------
 
@@ -685,6 +725,7 @@ class Registry:
     async def shutdown(self):
         if self._reaper:
             self._reaper.cancel()
+        # Persistent profiles are kept when the manager shuts down.
         for b in list(self.browsers.values()):
             with contextlib.suppress(Exception):
                 await self.destroy(b)
@@ -877,16 +918,19 @@ class Registry:
         b.start()
         return b
 
-    async def destroy(self, b: Browser):
+    async def destroy(self, b: Browser, wipe_profile: bool = False):
+        """Stop a browser and delete its files. With wipe_profile, a persistent profile it
+        used is deleted as well (used by the delete endpoints, not by manager shutdown)."""
         self.browsers.pop(b.id, None)
         for s in list(b.sessions):
             if s.on_overflow:
                 s.on_overflow()  # closes the session's WebSocket
         try:
-            await b.destroy()
+            await b.destroy(wipe_profile=wipe_profile)
         finally:
             self._release(b)
 
     async def destroy_app(self, app_name: str):
+        """Wipe every browser of an application, including their persistent profiles."""
         for b in [b for b in self.browsers.values() if b.app["name"] == app_name]:
-            await self.destroy(b)
+            await self.destroy(b, wipe_profile=True)

@@ -169,8 +169,9 @@ class Api:
         return b
 
     def _csrf(self, token: str, bid: str) -> str:
-        """Stateless CSRF token for the restart form. Browsers resend cached Basic credentials on
-        cross-site form posts, so the credentials alone do not prove the user meant the request."""
+        """Stateless CSRF token for the restart link. Browsers resend cached Basic credentials on
+        cross-site requests, so the credentials alone do not prove the user meant the request.
+        The token is an HMAC bound to the browser and the login, so it cannot be guessed."""
         msg = f"restart:{bid}:{token}".encode()
         return hmac.new(self.cfg.admin_token.encode(), msg, hashlib.sha256).hexdigest()
 
@@ -225,12 +226,13 @@ class Api:
             for b in browsers:
                 info = b.info()
                 vnc = info.get("vnc")
+                actions = []
                 if vnc:
                     plain, direct = self._vnc_urls(vnc, host)
-                    cell = (f'<a href="{esc(direct)}" target="_blank" rel="noopener noreferrer">open</a>'
-                            f" &middot; <code>{esc(plain)}</code>")
+                    cell = f"<code>{esc(plain)}</code>"
                     if b.vnc_password:
                         cell += f" &middot; own password: <code>{esc(b.vnc_password)}</code>"
+                    actions.append(f'<a href="{esc(direct)}" target="_blank" rel="noopener noreferrer">open</a>')
                 else:
                     cell = "no VNC"
                 profile = esc(info["profile"]) if info["profile"] else "(ephemeral)"
@@ -249,26 +251,32 @@ class Api:
                 else:
                     downloads = "none"
 
-                restart = (f'<form method="post" action="/admin/browsers/{esc(b.id)}/restart">'
-                           f'<input type="hidden" name="csrf" value="{self._csrf(token, b.id)}">'
-                           '<button type="submit">Restart</button></form>')
+                restart_href = f"/admin/browsers/{quote(b.id, safe='')}/restart?csrf={self._csrf(token, b.id)}"
+                actions.append(f'<a href="{esc(restart_href)}">restart</a>')
                 parts.append(
                     f"<tr><td><code>{esc(info['id'])}</code></td><td>{esc(info['state'])}</td>"
                     f"<td>{profile}</td><td>{size}</td><td>{cell}</td><td>{downloads}</td>"
-                    f"<td>{restart}</td></tr>")
+                    f"<td>{' &middot; '.join(actions)}</td></tr>")
             parts.append("</table>")
         parts.append("</body></html>")
-        # The page carries VNC logins: never cache it and never leak it through a Referer.
+        # The page carries VNC logins and CSRF tokens: never cache it and never leak it through a Referer.
         return web.Response(text="\n".join(parts), content_type="text/html", charset="utf-8",
                             headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
     async def admin_restart(self, request):
+        """Restart one browser. Reached by the "restart" link on /admin (GET) or by a POST form;
+        both must carry the CSRF token, as `csrf` in the query (GET) or in the form body (POST)."""
+        if request.method not in ("GET", "POST"):
+            raise web.HTTPMethodNotAllowed(request.method, ["GET", "POST"])
         auth = self._page_auth(request)
         if not auth:
             return self._login_required()
         b = self._page_browser(auth, request.match_info["b"])
-        form = await request.post()
-        supplied = str(form.get("csrf", ""))
+        if request.method == "GET":
+            supplied = request.query.get("csrf", "")
+        else:
+            form = await request.post()
+            supplied = str(form.get("csrf", ""))
         if not hmac.compare_digest(supplied.encode(), self._csrf(auth[2], b.id).encode()):
             raise Problem("forbidden", "missing or invalid CSRF token; reload /admin and try again")
         log.info("browser %s: restart requested from /admin", b.id)
@@ -296,6 +304,8 @@ class Api:
         return _json({"app": self.store.public(app), "token": token, "vncPassword": app["vncPassword"]}, 201)
 
     async def admin_delete(self, request):
+        """Delete an application: every browser is stopped and wiped (working directory and
+        profile), then the application's remaining data is removed."""
         self._admin(request)
         name = request.match_info["app"]
         if name not in self.store.apps:
@@ -329,7 +339,9 @@ class Api:
         return _json({"browser": self._browser(request).info()})
 
     async def browser_delete(self, request):
-        await self.reg.destroy(self._browser(request))
+        """Stop the browser and wipe it completely: working directory, downloads, run files
+        and, when it used one, its persistent profile."""
+        await self.reg.destroy(self._browser(request), wipe_profile=True)
         return _json({})
 
     async def browser_restart(self, request):
@@ -596,6 +608,9 @@ def build_app(cfg) -> web.Application:
     r.add_get("/", api.root)
     r.add_get("/admin", api.admin_page)
     r.add_get("/admin/", api.admin_page)
+    # The restart link on /admin is a GET that carries the CSRF token. HEAD must not be
+    # routed here, or a HEAD request would restart the browser.
+    r.add_get("/admin/browsers/{b}/restart", api.admin_restart, allow_head=False)
     r.add_post("/admin/browsers/{b}/restart", api.admin_restart)
     r.add_get("/admin/downloads/{b}/{name}", api.admin_download, allow_head=False)
 

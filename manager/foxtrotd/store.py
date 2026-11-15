@@ -15,7 +15,7 @@ from .errors import Problem
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 BLOB_RE = re.compile(r"^[0-9a-f]{32}$")
 VNC_PW_RE = re.compile(r"^[!-~]{6,64}$")  # printable ASCII, no spaces
-DEFAULT_QUOTAS = {"maxBrowsers": 4, "maxProfiles": 32, "maxBlobBytes": 1 << 30}
+DEFAULT_QUOTAS = {"maxBrowsers": 10, "maxProfiles": 32, "maxBlobBytes": 1 << 30}
 
 
 def hash_token(token: str) -> str:
