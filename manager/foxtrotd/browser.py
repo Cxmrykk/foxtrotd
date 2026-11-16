@@ -411,6 +411,15 @@ class Browser:
                    "-httpd", self.cfg.kasm_www,
                    "-interface", "0.0.0.0",
                    "-KasmPasswordFile", str(self.home / ".kasmpasswd"),
+                   # KasmVNC blacklists a client address after a few unauthenticated or failed
+                   # requests (default: 5, then a timeout that doubles). Basic auth produces such
+                   # requests in normal use (the challenge round trip, stale cached credentials
+                   # for a recycled port), and behind Docker NAT several viewers can share one
+                   # address. A blacklisted address gets 401 for the page's files or for the
+                   # WebSocket even with the right password. Both values are zeroed so the
+                   # blacklist is off whichever way the server interprets a zero threshold.
+                   "-BlacklistThreshold", "0",
+                   "-BlacklistTimeout", "0",
                    "-AlwaysShared",
                    "-auth", str(self.xauth), "-nolisten", "tcp"]
             if self.cfg.vnc_tls:
