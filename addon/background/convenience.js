@@ -24,6 +24,83 @@ const waitMode = (m) => {
   throw new FT.Err("bad_request", "waitUntil must be load, domcontentloaded, commit or none");
 };
 
+// ---- navigation errors ------------------------------------------------------
+// Firefox reports webNavigation errors as "Error code <nsresult>" (a decimal
+// number), not by name, so the codes have to be decoded here.
+const NAV_ERRORS = new Map([
+  [0x80004004, "NS_ERROR_ABORT"],
+  [0x804b0001, "NS_BINDING_FAILED"],
+  [0x804b0002, "NS_BINDING_ABORTED"],
+  [0x804b0003, "NS_BINDING_REDIRECTED"],
+  [0x804b0004, "NS_BINDING_RETARGETED"],
+  [0x804b000a, "NS_ERROR_MALFORMED_URI"],
+  [0x804b000d, "NS_ERROR_CONNECTION_REFUSED"],
+  [0x804b000e, "NS_ERROR_NET_TIMEOUT"],
+  [0x804b0010, "NS_ERROR_OFFLINE"],
+  [0x804b0012, "NS_ERROR_UNKNOWN_PROTOCOL"],
+  [0x804b0013, "NS_ERROR_PORT_ACCESS_NOT_ALLOWED"],
+  [0x804b0014, "NS_ERROR_NET_RESET"],
+  [0x804b001d, "NS_ERROR_CORRUPTED_CONTENT"],
+  [0x804b001e, "NS_ERROR_UNKNOWN_HOST"],
+  [0x804b001f, "NS_ERROR_REDIRECT_LOOP"],
+  [0x804b002a, "NS_ERROR_UNKNOWN_PROXY_HOST"],
+  [0x804b0047, "NS_ERROR_NET_INTERRUPT"],
+  [0x804b0048, "NS_ERROR_PROXY_CONNECTION_REFUSED"],
+  [0x804b004c, "NS_ERROR_NET_PARTIAL_TRANSFER"],
+  [0x804b004d, "NS_ERROR_LOAD_SHOWED_ERRORPAGE"],
+  [0x805d0021, "NS_ERROR_PARSED_DATA_CACHED"],
+]);
+
+// A load that was cancelled or replaced by another one (process switch, a
+// redirect, a script-driven reload, navigating away from a page that was still
+// loading). None of these mean the navigation we are waiting for failed.
+const BENIGN_NAV_ERRORS = new Set([
+  "NS_BINDING_ABORTED",
+  "NS_BINDING_REDIRECTED",
+  "NS_ERROR_ABORT",
+  "NS_ERROR_PARSED_DATA_CACHED",
+]);
+
+// How long a real error may stand before it fails the navigation. A commit
+// arriving in that window (a retry, a reload by a challenge page) replaces it.
+const NAV_ERROR_GRACE_MS = 1000;
+
+const navError = (raw) => {
+  const text = String(raw || "navigation failed");
+  const named = /NS_[A-Z0-9_]+/.exec(text);
+  if (named) return { name: named[0], text };
+  const num = /(\d{6,})/.exec(text);
+  const name = num ? NAV_ERRORS.get(Number(num[1])) || null : null;
+  return { name, text: name ? `${name} (${text})` : text };
+};
+
+const navFailed = (f) =>
+  new FT.Err("navigation_failed", f.event.url ? `${f.info.text}: ${f.event.url}` : f.info.text);
+
+// True once the tab reports a finished, real document.
+const tabSettled = async (tabId) => {
+  let tab;
+  try {
+    tab = await browser.tabs.get(tabId);
+  } catch (e) {
+    throw new FT.Err("navigation_failed", "the tab was closed while loading");
+  }
+  return tab.status === "complete" && !!tab.url && tab.url !== "about:blank";
+};
+
+// After an error was replaced by a later commit: is the tab showing a network
+// error page rather than the site? Error pages are privileged, so script
+// injection fails on them.
+const showsErrorPage = async (tabId) => {
+  try {
+    const results = await browser.tabs.executeScript(tabId, { code: "document.documentURI", runAt: "document_start" });
+    const uri = results && results[0];
+    return typeof uri !== "string" || /^about:(neterror|certerror|blocked)/i.test(uri);
+  } catch (e) {
+    return true;
+  }
+};
+
 // Collects top-frame navigation events from before the navigation is started.
 const navWatch = () => {
   const events = [];
@@ -41,6 +118,11 @@ const navWatch = () => {
   browser.webNavigation.onDOMContentLoaded.addListener(onDcl);
   browser.webNavigation.onCompleted.addListener(onLoad);
   browser.webNavigation.onErrorOccurred.addListener(onError);
+
+  const finish = async (tabId, earlierError) => {
+    if (earlierError && (await showsErrorPage(tabId))) throw navFailed(earlierError);
+  };
+
   return {
     stop() {
       browser.webNavigation.onCommitted.removeListener(onCommit);
@@ -50,17 +132,60 @@ const navWatch = () => {
     },
     async wait(tabId, until, timeoutMs) {
       const deadline = Date.now() + timeoutMs;
+      let held = null; // the real error currently in its grace period
       for (;;) {
+        let committed = false; // a top-level commit happened after the watch started
+        let aborted = false; // a load was cancelled or replaced
+        let failure = null; // latest real error not followed by a commit
+        let replaced = null; // a real error that a later commit replaced
+        let reached = false;
         for (const e of events) {
           if (e.tabId !== tabId) continue;
           if (e.kind === "error") {
-            if (/NS_BINDING_ABORTED/.test(e.error || "")) continue;
-            throw new FT.Err("navigation_failed", e.error || "navigation failed");
+            const info = navError(e.error);
+            if (info.name && BENIGN_NAV_ERRORS.has(info.name)) {
+              aborted = true;
+              continue;
+            }
+            failure = { event: e, info };
+            continue;
           }
-          if (e.kind === until) return;
+          if (e.kind === "commit") {
+            committed = true;
+            if (failure) {
+              replaced = failure;
+              failure = null;
+            }
+          }
+          // load / domcontentloaded count only after our own commit, so late
+          // events from the previous document are ignored.
+          if (e.kind === until && (until === "commit" || committed)) {
+            reached = true;
+            break;
+          }
         }
+
+        if (reached) return finish(tabId, replaced || failure);
+
+        if (failure) {
+          if (!held || held.event !== failure.event) held = { event: failure.event, since: Date.now() };
+          if (Date.now() - held.since >= NAV_ERROR_GRACE_MS) throw navFailed(failure);
+        } else {
+          held = null;
+        }
+
+        // A missed webNavigation event must not stall the wait: once our
+        // document has committed, the tab's own status is enough.
+        if (committed && !failure && until !== "commit" && (await tabSettled(tabId))) {
+          return finish(tabId, replaced);
+        }
+
         const left = deadline - Date.now();
-        if (left <= 0) throw new FT.Err("timeout", `navigation did not reach "${until}" in ${timeoutMs} ms`);
+        if (left <= 0) {
+          if (!failure && (committed || aborted) && (await tabSettled(tabId))) return finish(tabId, replaced);
+          if (failure) throw navFailed(failure);
+          throw new FT.Err("timeout", `navigation did not reach "${until}" in ${timeoutMs} ms`);
+        }
         await new Promise((r) => {
           notify = r;
           setTimeout(r, Math.min(left, 250));
